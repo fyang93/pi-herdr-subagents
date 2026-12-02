@@ -46,7 +46,7 @@ try {
   const session = nativeSessionId(base);
   assert.ok(session);
   assert.equal((await findSessionAgent(session))?.agent, started.agent, "Herdr knows the native ID without a hook");
-  await ask("Reply with exactly CODEX_BRIDGE_TEST_A.\nDo not use tools.");
+  await ask("\n\nReply with exactly CODEX_BRIDGE_TEST_A.\nDo not use tools.\n");
   assert.deepEqual(await wait(answer, "interactive answer"), { type: "done", summary: "CODEX_BRIDGE_TEST_A" });
   await ask("Reply with exactly CODEX_BRIDGE_TEST_B. Do not use tools.");
   await wait(() => answer()?.summary === "CODEX_BRIDGE_TEST_B", "live follow-up");

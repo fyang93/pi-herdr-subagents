@@ -11,7 +11,8 @@ import { readSubagentLoadout, writeAtomicFile } from "./session.ts";
 const FILE = fileURLToPath(import.meta.url);
 const ID = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i;
 const MAX_MESSAGE = 128 * 1024 * 1024; // Codex's own remote transport limit.
-const fingerprint = (message: string) => createHash("sha256").update(message.replaceAll("\r\n", "\n")).digest("hex");
+// Codex's composer trims pasted input before emitting the request.
+const fingerprint = (message: string) => createHash("sha256").update(message.replaceAll("\r\n", "\n").trim()).digest("hex");
 const clear = (base: string, ...suffixes: string[]) => suffixes.forEach(suffix => rmSync(`${base}.${suffix}`, { force: true }));
 
 export function codexReceipt(base: string, run: string) {
