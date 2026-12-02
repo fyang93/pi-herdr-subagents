@@ -6,6 +6,7 @@ import { getAgentDir, parseFrontmatter } from "@earendil-works/pi-coding-agent";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { parseEnv } from "node:util";
+import type { NativeCli } from "./native-cli.ts";
 
 type SubagentSessionMode = "standalone" | "lineage-only" | "fork";
 
@@ -27,8 +28,8 @@ interface AgentDefaults {
   cwd?: string;
   body?: string;
   disableModelInvocation?: boolean;
-  /** `claude` runs the agent in Claude Code instead of pi. */
-  cli?: "claude";
+  /** Run the agent in a supported external CLI instead of Pi. */
+  cli?: "claude" | NativeCli;
 }
 
 type AgentSource = "global" | "project";
@@ -133,7 +134,7 @@ function parseAgentDefinition(content: string, fallbackName: string): AgentDefin
     cwd: field("cwd"),
     body: body.trim() || undefined,
     disableModelInvocation: frontmatter["disable-model-invocation"] === true,
-    cli: oneOf(field("cli"), ["claude"] as const),
+    cli: oneOf(field("cli"), ["claude", "agy", "codex"] as const),
   };
 }
 

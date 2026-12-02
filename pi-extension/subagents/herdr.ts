@@ -2,13 +2,19 @@
  * herdr operations. Each subagent is a named herdr agent in the root pane
  * of its own background tab, in the parent's current workspace,
  * started with `herdr agent start` so it shows in herdr's agents sidebar, with
- * state reported by herdr's pi (or Claude) integration. Pane ids look like `w1:p2`.
+ * state and session identity reported by herdr. Pane ids look like `w1:p2`.
  */
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { promisify } from "node:util";
 import { createConnection, type Socket } from "node:net";
-import { existsSync, readFileSync } from "node:fs";
-import { isAbsolute, resolve } from "node:path";
+import { existsSync, mkdtempSync, readFileSync, rmdirSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { isAbsolute, join, resolve } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
+import { nativeSessionId } from "./native-cli.ts";
+import { codexPromptHash, codexReceipt } from "./codex-bridge.ts";
+import { readSubagentLoadout } from "./session.ts";
 
 const execFileAsync = promisify(execFile);
 // Bound CLI stalls, not agent execution time. Never retry mutating actions.
@@ -81,7 +87,7 @@ export function agentName(display: string, taken: Set<string>): string {
 export interface AgentLaunch {
   /** Display name; the herdr agent name is derived from it. */
   name: string;
-  kind: "pi" | "claude";
+  kind: "pi" | "claude" | "agy" | "codex";
   args: string[];
   env: Record<string, string>;
   cwd: string;
@@ -101,6 +107,69 @@ async function openTab(launch: AgentLaunch, signal?: AbortSignal): Promise<strin
     "--label", launch.name, "--cwd", launch.cwd, ...env,
   ], { timeout: 0 });
   return root_pane.pane_id;
+}
+
+/** The helper survives a Pi restart, but exits when its single TUI disconnects. */
+async function startCodexBridge(launch: AgentLaunch, pane: string, signal?: AbortSignal) {
+  const dir = mkdtempSync(join(tmpdir(), "pi-codex-"));
+  const resume = launch.args[0] === "resume" ? [launch.args[1]] : [];
+  const env: NodeJS.ProcessEnv = { ...process.env, ...launch.env, HERDR_PANE_ID: pane };
+  delete env.HERDR_TAB_ID;
+  const child = spawn(process.execPath, [fileURLToPath(new URL("./codex-bridge.ts", import.meta.url)), dir, ...resume], {
+    cwd: launch.cwd, env, stdio: ["ignore", "pipe", "ignore"], detached: true,
+  });
+  const stop = () => { child.kill(); };
+  child.once("close", () => { try { rmdirSync(dir); } catch { /* Already cleaned or not empty. */ } });
+  try {
+    const startup = AbortSignal.any([AbortSignal.timeout(10_000), ...(signal ? [signal] : [])]);
+    await new Promise<void>((ready, reject) => {
+      const onAbort = () => finish(() => reject(startup.reason));
+      const onClose = () => finish(() => reject(new Error("Codex app-server bridge did not start.")));
+      const onData = (chunk: Buffer) => { if (chunk.toString().includes("ready")) finish(ready); };
+      function finish(done: () => void) {
+        startup.removeEventListener("abort", onAbort);
+        child.off("close", onClose);
+        child.stdout.off("data", onData);
+        done();
+      }
+      child.once("error", error => finish(() => reject(error)));
+      child.once("close", onClose);
+      child.stdout.on("data", onData);
+      startup.addEventListener("abort", onAbort, { once: true });
+      if (startup.aborted) onAbort();
+    });
+    child.stdout.destroy();
+    child.unref();
+    return { stop, args: [...launch.args, "--remote", `unix://${join(dir, "rpc")}`] };
+  } catch (error) { stop(); throw error; }
+}
+
+async function prepareCodexPrompt(agent: string, pane: string, launch: AgentLaunch, signal?: AbortSignal) {
+  const { PI_SUBAGENT_NATIVE_BASE: base, PI_SUBAGENT_NATIVE_RUN: run } = launch.env;
+  const ready = () => {
+    try { return readFileSync(`${base}.native-ready`, "utf8") === run && nativeSessionId(base); }
+    catch { return undefined; }
+  };
+  // The notice can appear before thread/start returns. Dismiss only its
+  // explicitly non-trusting action; never answer project or tool approvals.
+  let skipped = false;
+  const deadline = Date.now() + 15_000;
+  do {
+    const screen: string = await herdrAsync(["pane", "read", pane, "--source", "visible"], { raw: true, signal });
+    const reviewing = /Hooks\s+need\s+review/.test(screen) && /Continue\s+without\s+trusting/.test(screen) && /esc\s+skip/.test(screen);
+    if (reviewing && !skipped) {
+      await herdrAsync(["agent", "send-keys", agent, "esc"], { signal });
+      skipped = true;
+    } else if (!reviewing) {
+      const id = ready();
+      if (id) {
+        await herdrAsync(["pane", "report-agent-session", pane, "--source", "herdr:codex", "--agent", "codex", "--agent-session-id", id], { signal });
+        return;
+      }
+    }
+    await sleep(150, undefined, { signal });
+  } while (Date.now() < deadline);
+  throw new Error("Codex did not open the requested thread through its app-server.");
 }
 
 /**
@@ -138,31 +207,39 @@ export async function startAgent(launch: AgentLaunch, signal?: AbortSignal): Pro
   creationQueue = opening.catch(() => {});
   const surface = await opening;
   await herdrAsync(["pane", "rename", surface, launch.name]).catch(() => {});
+  let bridge: Awaited<ReturnType<typeof startCodexBridge>> | undefined;
   try {
     await waitForShell(surface, signal);
+    if (launch.kind === "codex") bridge = await startCodexBridge(launch, surface, signal);
     let agent = "";
     for (let attempt = 0; ; attempt++) {
       const taken = new Set<string>(((await herdrAsync(["agent", "list"], { signal }))?.agents ?? []).map((a: any) => a.name).filter(Boolean));
       agent = agentName(launch.name, taken);
       try {
-        await herdrAsync(["agent", "start", agent, "--kind", launch.kind, "--pane", surface, "--timeout", "60000", "--", ...launch.args], { signal, timeout: 70_000 });
+        await herdrAsync(["agent", "start", agent, "--kind", launch.kind, "--pane", surface, "--timeout", "60000", "--", ...(bridge?.args ?? launch.args)], { signal, timeout: 70_000 });
         break;
       } catch (error) {
         // Another parent took the name meanwhile; nothing started, so pick again once.
         if (error instanceof HerdrError && error.code === "agent_name_taken" && attempt === 0) continue;
         if (error instanceof HerdrError && error.code === "agent_not_ready") {
-          const command = launch.kind === "claude" ? "claude --dangerously-skip-permissions" : "pi";
+          const command = launch.kind === "claude" ? "claude --dangerously-skip-permissions" : launch.kind;
           throw new Error(`${launch.kind} did not become ready; it may be waiting at a startup dialog in ${launch.cwd}. Answer it by running \`${command}\` there once, then spawn again.`);
         }
         throw error;
       }
     }
+    if (bridge) await prepareCodexPrompt(agent, surface, launch, signal);
     return { surface, agent };
   } catch (error) {
     // Keep what the pane printed (a bad model, an extension error) before closing it.
     let output = "";
-    try { output = (await readScreen(surface, 40)).split("\n").filter((line) => line.trim()).slice(-8).join("\n"); } catch {}
+    try {
+      const screen = await readScreen(surface, 40);
+      const visible = screen.trim() ? screen : await herdrAsync(["pane", "read", surface, "--source", "visible"], { raw: true });
+      output = visible.split("\n").filter((line: string) => line.trim()).slice(-8).join("\n");
+    } catch {}
     const leftOpen = await closePane(surface).then(() => "", () => `\nIts herdr pane ${surface} could not be closed; close it in herdr.`);
+    bridge?.stop();
     throw new Error(`${String((error as any)?.message ?? error)}${output ? `\nLast output in the pane:\n${output}` : ""}${leftOpen}`);
   }
 }
@@ -172,9 +249,28 @@ export async function readScreen(surface: string, lines = 50): Promise<string> {
   return (await herdrAsync(["pane", "read", surface, "--source", "recent-unwrapped", "--lines", String(Math.max(1, lines))], { raw: true })).trimEnd();
 }
 
-/** Submit a prompt to a Claude agent, which queues it while a turn runs. */
+/** Submit a prompt to an external CLI using Herdr's native input handling. */
 export async function promptAgent(agent: string, text: string, signal?: AbortSignal): Promise<void> {
   await herdrAsync(["agent", "prompt", agent, text], { signal });
+}
+
+/** Terminal delivery alone is not confirmation: wait for this exact input's RPC receipt. */
+export async function promptCodexAgent(agent: string, base: string, text: string, signal?: AbortSignal): Promise<void> {
+  const native = readSubagentLoadout(base)?.native;
+  if (native?.kind !== "codex") throw new Error("Missing Codex run state.");
+  const hash = codexPromptHash(text);
+  const before = codexReceipt(base, native.run)?.seq ?? 0;
+  await promptAgent(agent, text, signal);
+  const until = Date.now() + 8000;
+  do {
+    const receipt = codexReceipt(base, native.run);
+    if (receipt && receipt.seq > before && receipt.hash === hash) {
+      if (!receipt.accepted) throw new Error("The Codex app-server rejected the message; check the pane.");
+      return;
+    }
+    await sleep(100, undefined, { signal });
+  } while (Date.now() < until);
+  throw new Error("Codex did not confirm the submitted message. It may still be queued; check the pane before retrying.");
 }
 
 export async function closeSurface(surface: string, session?: string): Promise<void> {
@@ -319,8 +415,8 @@ export function interpretExitSidecar(data: unknown): ExitResult | undefined {
   return { reason: "done", exitCode: 0, ...summary };
 }
 
-function readExitSidecar(sessionFile?: string): ExitResult | undefined {
-  const exitFile = sessionFile && `${sessionFile}.exit`;
+function readExitSidecar(sessionFile?: string, suffix = ".exit"): ExitResult | undefined {
+  const exitFile = sessionFile && sessionFile + suffix;
   try {
     if (!exitFile || !existsSync(exitFile)) return undefined;
     return interpretExitSidecar(JSON.parse(readFileSync(exitFile, "utf-8")));
@@ -336,12 +432,26 @@ function readExitSidecar(sessionFile?: string): ExitResult | undefined {
 export async function waitForExit(
   agent: string,
   signal: AbortSignal,
-  options: { interval: number; sessionFile?: string; session?: string; exitGrace?: number; onTick?: (status: AgentStatus | null, pane?: string) => void },
+  options: {
+    interval: number; sessionFile?: string; session?: string | (() => string | undefined); exitGrace?: number;
+    /** A native CLI without a shutdown receipt can leave a final answer when the user exits. */
+    useAnswerOnExit?: boolean;
+    /** Require an initial native identity report, so a broken backend can't hang forever. */
+    identityTimeout?: number;
+    isReady?: () => boolean;
+    /** A native pane switched threads without emitting a separate Herdr session change. */
+    isReplaced?: () => boolean;
+    /** Don't close a native TUI during a prompt delivery handshake. */
+    holdExit?: () => boolean;
+    onTick?: (status: AgentStatus | null, pane?: string) => void;
+  },
 ): Promise<ExitResult> {
   const aborted = () => new Error("Aborted while waiting for subagent to finish");
-  // The session the agent must still report: a Claude session id, else the pi session file.
-  const expected = options.session ?? (options.sessionFile && resolve(options.sessionFile));
+  const expectedSession = () => typeof options.session === "function" ? options.session() :
+    options.session ?? (options.sessionFile && resolve(options.sessionFile));
   let exitedBefore = false;
+  const identityDeadline = options.identityTimeout ? Date.now() + options.identityTimeout : undefined;
+  let identitySeen = false;
   let markerSince: number | undefined;
   let found: Awaited<ReturnType<typeof agentStatus>> = null;
   // herdr is asked for the status on start, on each event, every 15 s as a safety
@@ -354,11 +464,26 @@ export async function waitForExit(
   try {
     for (;;) {
       if (signal.aborted) throw aborted();
+      if (identityDeadline) {
+        identitySeen ||= options.isReady ? options.isReady() : !!expectedSession();
+        if (!identitySeen && Date.now() >= identityDeadline) return {
+          reason: "error", exitCode: 1,
+          errorMessage: `Agent ${agent} did not report a session ID; check its native CLI setup.`,
+        };
+      }
       const marker = readExitSidecar(options.sessionFile);
-      if (marker) markerSince ??= Date.now();
+      if (options.isReplaced?.()) return {
+        ...(marker ?? readExitSidecar(options.sessionFile, ".answer") ?? {
+          reason: "interrupted" as const, exitCode: 1, errorMessage: `Agent ${agent} switched sessions.`,
+        }),
+        preservePane: true,
+      };
+      markerSince = marker ? markerSince ?? Date.now() : undefined;
+      let moved = false;
       if (check || !live || exitedBefore || marker || Date.now() - lastCheck >= 15_000) {
         check = false;
         found = await agentStatus(agent, signal);
+        const expected = expectedSession();
         if (found && found !== "exited" && expected && found.session && found.session !== expected) {
           return {
             ...(marker ?? readExitSidecar(options.sessionFile) ?? {
@@ -369,6 +494,7 @@ export async function waitForExit(
         }
         lastCheck = Date.now();
         if (found && found !== "exited" && found.pane !== pane) {
+          moved = true;
           pane = found.pane;
           stopEvents();
           stopEvents = watchPaneEvents(pane, notify);
@@ -376,15 +502,27 @@ export async function waitForExit(
       }
       if (signal.aborted) throw aborted();
       // Even after the grace period, check session ownership before allowing pane cleanup.
-      if (marker && Date.now() - markerSince! >= (options.exitGrace ?? 30_000)) return marker;
       if (found === "exited") {
-        // pi writes its marker just before exiting; look once more before calling it an interruption.
+        // Pi writes its marker just before exiting; look once more before calling it an interruption.
         const late = marker ?? readExitSidecar(options.sessionFile);
-        if (late) return late;
-        if (exitedBefore) return { reason: "interrupted", exitCode: 1, errorMessage: `Agent ${agent} exited without a completion marker.` };
+        if (late) return options.useAnswerOnExit ? { ...late, preservePane: true } : late;
+        if (exitedBefore) {
+          const answer = options.useAnswerOnExit && readExitSidecar(options.sessionFile, ".answer");
+          if (answer) return { ...answer, preservePane: true }; // the alias no longer owns the pane
+          return { reason: "interrupted", exitCode: 1, errorMessage: `Agent ${agent} exited without a completion marker.` };
+        }
         exitedBefore = true;
       } else {
         exitedBefore = false;
+        if (marker && !options.holdExit?.() && !options.isReplaced?.() && Date.now() - markerSince! >= (options.exitGrace ?? 30_000)) {
+          // Herdr status is async; a newly accepted turn can revoke the old result while we wait.
+          const latest = readExitSidecar(options.sessionFile);
+          if (latest && latest.reason === marker.reason && latest.summary === marker.summary && latest.errorMessage === marker.errorMessage) {
+            if (moved) options.onTick?.(found?.status ?? null, found?.pane);
+            return latest;
+          }
+          markerSince = undefined;
+        }
         options.onTick?.(found?.status ?? null, found?.pane);
       }
       if (check && !exitedBefore) continue;

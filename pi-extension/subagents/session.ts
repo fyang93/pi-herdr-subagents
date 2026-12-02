@@ -15,6 +15,7 @@ import {
 import { randomUUID } from "node:crypto";
 import { dirname, join } from "node:path";
 import type { FileEntry, SessionEntry } from "@earendil-works/pi-coding-agent";
+import type { NativeCli } from "./native-cli.ts";
 
 export type SeededSubagentSessionMode = "lineage-only" | "fork";
 
@@ -91,6 +92,8 @@ export interface SubagentLoadout {
    * of its sidecars: Claude keeps the transcript, and resumes it by this id.
    */
   claude?: { session: string; model: string | null };
+  /** The CLI owns its transcript and assigns the session ID, recorded separately. */
+  native?: { kind: NativeCli; model: string | null; run: string; autoExit: boolean };
 }
 
 /** Path of the loadout sidecar written next to a subagent session file. */
@@ -99,7 +102,7 @@ export function loadoutSidecarPath(sessionFile: string): string {
 }
 
 /** Replace a sidecar only after the complete write succeeds, preserving existing permissions. */
-function writeAtomicFile(file: string, content: string): void {
+export function writeAtomicFile(file: string, content: string): void {
   const mode = statSync(file, { throwIfNoEntry: false })?.mode;
   const tmp = `${file}.${randomUUID()}.tmp`;
   try {
@@ -131,7 +134,10 @@ export function readSubagentLoadout(sessionFile: string): SubagentLoadout | null
       (parsed.systemPromptMode === null || parsed.systemPromptMode === "append" || parsed.systemPromptMode === "replace") &&
       (parsed.spawnable === null || (Array.isArray(parsed.spawnable) && parsed.spawnable.every((name: unknown) => typeof name === "string"))) &&
       (parsed.interactive === undefined || typeof parsed.interactive === "boolean") &&
-      (parsed.claude === undefined || (typeof parsed.claude?.session === "string" && isNullableString(parsed.claude.model)));
+      (parsed.claude === undefined || (typeof parsed.claude?.session === "string" && isNullableString(parsed.claude.model))) &&
+      (parsed.native === undefined || (parsed.claude === undefined &&
+        (parsed.native?.kind === "agy" || parsed.native?.kind === "codex") && isNullableString(parsed.native.model) &&
+        typeof parsed.native.run === "string" && typeof parsed.native.autoExit === "boolean"));
     return valid ? (parsed as SubagentLoadout) : null;
   } catch {
     return null;

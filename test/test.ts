@@ -12,6 +12,7 @@ import { visibleWidth } from "@earendil-works/pi-tui";
 import { initTheme, parseSessionEntries } from "@earendil-works/pi-coding-agent";
 import { setTimeout as delay } from "node:timers/promises";
 import * as subagentsModule from "../pi-extension/subagents/index.ts";
+import { installNativeHooks } from "../pi-extension/subagents/native-cli.ts";
 
 import {
   getSessionId,
@@ -2053,6 +2054,78 @@ describe("tool registration", () => {
       process.env = env;
     }
   });
+
+  for (const kind of ["agy", "codex"] as const) {
+    it(`launches and steers a ${kind} profile and resumes its exact native session`, async () => {
+      const state = subagentsModule.__test__, deps = state.launchDeps, saved = { ...deps };
+      const env = { ...process.env };
+      try {
+        await withIsolatedAgentEnv(async ({ projectDir, projectAgentsDir }) => {
+          const key = kind === "agy" ? "HOME" : "CODEX_HOME";
+          const nativeHome = mkdtempSync(join(tmpdir(), "subagent-native-home-"));
+          Object.assign(process.env, { HERDR_ENV: "1", HERDR_PANE_ID: "w1:p1", [key]: nativeHome });
+          if (kind === "agy") {
+            delete process.env.ANTIGRAVITY_CLI_CONFIG_DIR;
+            installNativeHooks();
+          }
+          writeAgentFile(projectAgentsDir, "reviewer", `name: reviewer\ncli: ${kind}\nauto-exit: true\nsystem-prompt: replace\nsession-mode: fork\ntools: read`, "You review code.");
+          const launches: Parameters<typeof deps.startAgent>[0][] = [], prompts: string[][] = [];
+          deps.startAgent = async (launch) => { launches.push(launch); return { surface: "w1:p2", agent: "reviewer" }; };
+          deps.promptAgent = async (agent, text) => { prompts.push([agent, text]); };
+          deps.promptCodexAgent = async (agent, _base, text) => { prompts.push([agent, text]); };
+          deps.watchSubagent = async () => ({ summary: "", exitCode: 0, elapsed: 0 });
+          const ids: string[] = [];
+          deps.findSessionAgent = async (id) => { ids.push(id); return null; };
+          const { api, registeredTools } = createMockExtensionApi();
+          subagentsModule.default(api as any);
+          const tool = (name: string) => registeredTools.find(item => item.name === name);
+          const ctx = { cwd: projectDir, model: { provider: "parent", id: "pi-model" }, sessionManager: {
+            getSessionFile: () => join(projectDir, "parent.jsonl"), getSessionDir: () => projectDir, getSessionId: () => "parent-id",
+          } };
+          const spawned = await tool("subagent").execute("call", { agent: "reviewer", task: "review it" }, undefined, undefined, ctx);
+          const base = spawned.details.sessionFile;
+          const [launch] = launches;
+          assert.equal(launch.kind, kind);
+          assert.equal(launch.env.PI_SUBAGENT_NATIVE_BASE, base);
+          if (kind === "agy") assert.deepEqual(launch.args, []);
+          else assert.deepEqual(launch.args, ["-c", "check_for_update_on_startup=false"]);
+          assert.equal(existsSync(base), false, "the child owns the transcript");
+          assert.match(prompts[0][1], /You review code\.[\s\S]*review it/);
+
+          const message = (message: string) => tool("subagent_message").execute("call", { name: "reviewer", message }, undefined, undefined, ctx);
+          assert.equal((await message("also tests")).details.status, "steered");
+          assert.deepEqual(prompts[1], ["reviewer", "also tests"]);
+          if (kind === "codex") {
+            const child = [...state.runningSubagents.values()][0];
+            const send = deps.promptCodexAgent;
+            deps.promptCodexAgent = async () => {
+              assert.equal(child.codexDelivering, true);
+              writeFileSync(base + ".exit", JSON.stringify({ type: "done", summary: "Previous turn" }));
+              throw new Error("acknowledgment not observed");
+            };
+            assert.match((await message("may have been queued")).details.error, /acknowledgment not observed/);
+            assert.equal(child.codexDelivering, false);
+            assert.equal(launches.length, 1, "a possibly accepted message must not be replayed by resume");
+            deps.promptCodexAgent = send;
+          }
+          state.runningSubagents.clear();
+          assert.match((await message("cannot resume yet")).details.error, /did not report a session ID/);
+          const nativeId = "ccd0a168-da59-4cc1-89e2-5218333a3d27";
+          writeFileSync(base + ".native-id", nativeId);
+          const resumed = await message("one more");
+          assert.equal(resumed.details.sessionId, nativeId);
+          assert.deepEqual(ids, [nativeId]);
+          assert.deepEqual(launches[1].args, kind === "agy" ? ["--conversation", nativeId] : ["resume", nativeId, ...launch.args]);
+          assert.notEqual(launches[1].env.PI_SUBAGENT_NATIVE_RUN, launch.env.PI_SUBAGENT_NATIVE_RUN);
+          assert.deepEqual(prompts[2], ["reviewer", "one more"]);
+        });
+      } finally {
+        Object.assign(deps, saved);
+        state.runningSubagents.clear(); state.startingSessions.clear();
+        process.env = env;
+      }
+    });
+  }
 
   it("claude-hook.ts ends an autonomous run at Stop, an interactive one when Claude exits", () => {
     const dir = createTestDir(), hook = fileURLToPath(new URL("../pi-extension/subagents/claude-hook.ts", import.meta.url));

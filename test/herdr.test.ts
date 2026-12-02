@@ -263,6 +263,57 @@ it("treats a reused name with a different session as exited, without adopting or
   }
 });
 
+it("fails a native launch when no session identity arrives before the readiness deadline", async () => {
+  reply("agent", { result: { agent: { pane_id: "w1:p9", agent_status: "idle" } } });
+  const result = await herdr.waitForExit("scout", new AbortController().signal, {
+    interval: 1, sessionFile: join(dir, "missing-native-id"), session: () => undefined, identityTimeout: 15,
+  });
+  assert.equal(result.reason, "error");
+  assert.match(result.errorMessage!, /did not report a session ID/);
+});
+
+it("does not close Codex on a completion revoked while a follow-up is being accepted", async () => {
+  const base = join(dir, "codex-follow-up");
+  const file = base + ".exit";
+  let sending = true, ticks = 0;
+  writeFileSync(file, JSON.stringify({ type: "done", summary: "Previous turn" }));
+  reply("agent", { result: { agent: { pane_id: "w1:p9", agent_status: "idle" } } });
+  try {
+    const result = await herdr.waitForExit("scout", AbortSignal.timeout(3000), {
+      interval: 1, exitGrace: 0, sessionFile: base, holdExit: () => sending,
+      onTick() {
+        if (++ticks === 2) { rmSync(file); sending = false; }
+        if (ticks === 3) writeFileSync(file, JSON.stringify({ type: "done", summary: "Follow-up" }));
+      },
+    });
+    assert.equal(result.summary, "Follow-up");
+  } finally { rmSync(file, { force: true }); }
+});
+
+it("learns a native ID after launch and returns a cached answer only after the CLI exits", async () => {
+  const base = join(dir, "native-child");
+  const signal = new AbortController().signal;
+  const identity = { kind: "id", value: "native-id" };
+  const active = (value: string) => reply("agent", { result: { agent: { pane_id: "w1:p9", agent_status: "idle", agent_session: { ...identity, value } } } });
+  writeFileSync(base + ".answer", JSON.stringify({ type: "done", summary: "Native answer" }));
+  active(identity.value);
+  let session: string | undefined;
+  const baseOptions = { interval: 1, sessionFile: base, session: () => session, useAnswerOnExit: true };
+  try {
+    const result = await herdr.waitForExit("scout", signal, { ...baseOptions, onTick() {
+      session = identity.value;
+      reply("agent", { error: { code: "agent_not_found", message: "gone" } });
+    } });
+    assert.deepEqual(result, { reason: "done", exitCode: 0, summary: "Native answer", preservePane: true });
+    active("different-native-id");
+    const replaced = await herdr.waitForExit("scout", signal, baseOptions);
+    assert.equal(replaced.reason, "interrupted");
+    assert.equal(replaced.preservePane, true);
+  } finally {
+    rmSync(base + ".answer");
+  }
+});
+
 it("preserves the pane and original result when a completed session is replaced, even with no exit grace", async () => {
   const session = join(dir, "completed-original.jsonl");
   writeFileSync(session + ".exit", JSON.stringify({ type: "done", summary: "Original answer" }));

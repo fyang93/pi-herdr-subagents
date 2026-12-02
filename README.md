@@ -37,7 +37,7 @@ subagent({ agent: "worker", name: "dark-mode", task: "Implement the dark mode to
 | `agent` | string | required | Known, permitted agent profile |
 | `task` | string | required | Task prompt |
 | `name` | string | agent name | Display name: one line, 1–64 characters, no control characters. Whitespace is trimmed; blank uses the agent name. Quotes and backslashes are allowed. Duplicates get suffixes (`scout-2`, …), shortening the base if needed; existing names remain addressable |
-| `model` | string | profile's model, else parent's current model | Launch override. Thinking is inherited if the profile omits it. Resume restores model/thinking from the session |
+| `model` | string | profile's model, else Pi's parent model or the external CLI's default | Launch override. Pi inherits thinking if the profile omits it and restores model/thinking from its session on resume |
 | `cwd` | string | profile's `cwd`, else caller's directory | Working directory; see [Role folders](#role-folders) |
 
 ### Messaging and resume
@@ -82,7 +82,7 @@ You are a specialized agent that does X...
 | --- | --- | --- |
 | `name` | string | Profile name used by `agent` |
 | `description` | string | Shown in `subagents_list` |
-| `model` | string | Launch default; omitted inherits the parent's current model. `${NAME}` expands an environment variable, else one from the project's `.env`; missing or empty variables fail the launch. All missing names are reported together (deduplicated); `subagents_list` shows errors beside affected profiles without hiding the others |
+| `model` | string | Launch default; omitted inherits the parent's model for Pi, or uses the external CLI's default. `${NAME}` expands an environment variable, else one from the project's `.env`; missing or empty variables fail the launch. All missing names are reported together (deduplicated); `subagents_list` shows errors beside affected profiles without hiding the others |
 | `thinking` | string | Pi level: `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`. Applies with or without `model`; omitted inherits the parent's level on launch |
 | `tools` | string or string[] | Plain names (`read,bash,codemode`) are a strict allowlist; `+name`/`-name` selectors (`"+codemode -bash"` or `[+codemode, -bash]`) modify defaults in order and retain extension tools. Mixing forms (`read,-bash`) is rejected at spawn. Empty/omitted uses defaults. `ask_question` and permitted spawning tools are added automatically |
 | `subagent_agents` | string | Comma-separated profiles the child may spawn. A non-empty list grants `subagent`, `subagent_message`, `subagents_list` and restricts targets; empty/omitted denies spawning. An agent cannot spawn its own profile, even if listed |
@@ -93,7 +93,7 @@ You are a specialized agent that does X...
 | `interactive` | boolean | Suppress blocked-dialog notifications when true; default is the inverse of `auto-exit`. Set explicitly to override |
 | `cwd` | string | Default working directory; see [Role folders](#role-folders) |
 | `disable-model-invocation` | boolean | Hide from `subagents_list`, but allow explicit spawning |
-| `cli` | string | `claude` runs the agent in Claude Code instead of pi; see [Claude Code agents](#claude-code-agents) |
+| `cli` | string | Omit for Pi; `claude` for [Claude Code](#claude-code-agents), `agy` or `codex` for [Antigravity or Codex](#antigravity-and-codex-agents) |
 
 ### Auto-exit
 
@@ -109,9 +109,24 @@ Hooks passed with `--settings` hand Claude's final answer to the parent: with `a
 
 Claude Code asks once to trust a folder and once to accept bypass-permissions mode. herdr TUI preflights readiness: a launch waiting at either dialog fails with a hint to run `claude --dangerously-skip-permissions` there once. Install its Claude integration (`herdr integration install claude`) so it reports the child's state and session. Claude Code and its hook runtime/shell must still be available on the host; the real-process smoke tests cover Pi, not Claude Code.
 
+### Antigravity and Codex agents
+
+Use `cli: agy` or `cli: codex` for a standalone, interactive TUI in its own Herdr tab. Each CLI uses its own model IDs, config, sandbox, and tool approvals; this extension does not bypass them. The profile body is prepended to the first task. Pi's `system-prompt`, `tools`, `thinking`, `skills`, `subagent_agents`, `session-mode`, `ask_question`, and usage statistics do not apply.
+
+Setup on macOS/Linux:
+
+- **Codex:** Install a recent `codex` with `--remote unix://PATH` support (tested on 0.163.0) and log in normally. No Herdr Codex integration, hook installation, or `/hooks` review is needed. The native TUI connects to a per-pane [Codex app-server](https://developers.openai.com/codex/app-server) over a private Unix socket. Pi observes that thread's completion events and reports its ID to Herdr. Existing trust and tool-approval settings are not changed: trusted hooks still work, and project config from untrusted folders is not loaded. If Codex shows its startup notice for untrusted hooks, the extension dismisses it without trusting any hooks. Tool approvals still happen in the TUI.
+- **Antigravity:** Install and log into `agy`. If needed, complete its first-run prompts in your workspace. Then run `herdr integration install antigravity-cli` and, from this package's directory, `node pi-extension/subagents/native-cli.ts --install agy`. The installer only adds this extension's hook group to the official `~/.gemini/config/hooks.json`; an alternate `ANTIGRAVITY_CLI_CONFIG_DIR` is not supported. Keep the installed hook code outside agent-writable workspaces and re-run the installer after updating the extension or Node.
+
+Copy the corresponding profile into `.pi/agents/` or your Pi config's `agents/`, then use `/subagent antigravity <task>` or `/subagent codex <task>` inside Pi.
+
+With `auto-exit: true`, the final answer is returned and the pane closes at completion. For agy the Stop hook reads the transcript when it reports `fullyIdle`; Codex reports completion over its app-server connection. Otherwise, Pi returns the latest completed answer when you quit the CLI, and the shell pane can remain open. `subagent_message` submits through Herdr while the child is live and reopens finished sessions by their exact native ID (`agy --conversation <id>` or `codex resume <id>`). Resumed work auto-exits.
+
+To smoke-test the real Codex TUI, run `npm run test:codex` from a Herdr pane with Codex logged in. It makes real model calls; set `CODEX_E2E_MODEL` to override your default model.
+
 ## Example agents
 
-Optional profiles live in [`examples/agents/`](examples/agents/). They are not discovered automatically. Review their models, tools and instructions before copying the profiles you want into project `.pi/agents/` or global `~/.pi/agent/agents/` (or `$PI_CODING_AGENT_DIR/agents/`). The worker example delegates to scout and researcher, so install those too if you retain its delegation policy. The claude example runs in Claude Code (see [Claude Code agents](#claude-code-agents)).
+Optional profiles live in [`examples/agents/`](examples/agents/). They are not discovered automatically. Review their models, tools and instructions before copying the profiles you want into project `.pi/agents/` or global `~/.pi/agent/agents/` (or `$PI_CODING_AGENT_DIR/agents/`). The worker example delegates to scout and researcher, so install those too if you retain its delegation policy.
 
 From a checkout of this repository, to install them all into a project without overwriting existing profiles:
 
@@ -128,8 +143,10 @@ cp -n examples/agents/*.md /path/to/project/.pi/agents/
 | **researcher** | `openai/gpt-5.6-luna` | Defaults − `edit`, `write` + `codemode` | Web research, synthesized into a sourced brief |
 | **worker** | parent's current model | Defaults + `codemode` + spawning | General implementer; may spawn `scout` and `researcher` |
 | **claude** | `opus` (Claude Code) | Claude Code's own | Self-driving investigation, experimentation and code exploration |
+| **antigravity** | Antigravity's default | Antigravity's own | Focused workspace tasks |
+| **codex** | Codex's default | Codex's own | Focused implementation, testing, or review |
 
-All four use `auto-exit: true` and `system-prompt: append`.
+All examples use `auto-exit: true`. Pi and Claude examples also use `system-prompt: append`.
 
 ## Role folders
 
