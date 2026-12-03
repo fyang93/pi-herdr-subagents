@@ -10,6 +10,7 @@ import { it } from "node:test";
 // The contract covers module syntax, not subprocess launch paths or arbitrary JS evaluation.
 const imports: Record<string, readonly string[]> = {
   "sidecar-file.ts": [],
+  "lifecycle.ts": [],
   "notice-delivery.ts": [],
   "pi-session.ts": [],
   "native-state.ts": ["sidecar-file.ts"],
@@ -23,8 +24,8 @@ const imports: Record<string, readonly string[]> = {
   // Entry points: never import one from another module in production.
   "claude-hook.ts": ["sidecar-file.ts"],
   "codex-bridge.ts": ["native-state.ts", "session-store.ts", "sidecar-file.ts"],
-  "subagent-done.ts": ["pi-session.ts", "session-store.ts"],
-  "index.ts": ["agents.ts", "agy-observer.ts", "child-launch.ts", "herdr.ts", "native-state.ts", "notice-delivery.ts", "pi-session.ts", "render.ts", "session-store.ts"],
+  "subagent-done.ts": ["lifecycle.ts", "pi-session.ts", "session-store.ts"],
+  "index.ts": ["agents.ts", "agy-observer.ts", "child-launch.ts", "herdr.ts", "lifecycle.ts", "native-state.ts", "notice-delivery.ts", "pi-session.ts", "render.ts", "session-store.ts"],
 };
 const entryPoints = new Set(["claude-hook.ts", "codex-bridge.ts", "subagent-done.ts", "index.ts"]);
 

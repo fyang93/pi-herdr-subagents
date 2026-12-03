@@ -55,26 +55,12 @@ import { clearNativeInputState, codexDetached, isNativeCli, nativeRunReady, nati
 import { checkPiIntegration, EXTENSION_FILE, prepareChildLaunch } from "./child-launch.ts";
 import { observeAgy } from "./agy-observer.ts";
 import { createNoticeDelivery } from "./notice-delivery.ts";
+import { createModuleLifecycle } from "./lifecycle.ts";
 
 // Decide before any process-global writes: a skipped worktree copy must not replace the
 // active copy's abort controller or child counter merely by being imported.
 const INERT_COPY = anotherCopyLoaded();
 const launchDeps = { startAgent, promptAgent, promptCodexAgent, findSessionAgent, watchSubagent };
-
-// Survive /reload: abort watchers from the previous module load.
-// /reload re-imports this file, giving fresh module-level state, but closures from
-// the old module keep running. See https://github.com/HazAT/pi-interactive-subagents/issues/5
-const POLL_ABORT_KEY = Symbol.for("pi-subagents/poll-abort-controller");
-
-if (!INERT_COPY) {
-  const prevAbort = (globalThis as any)[POLL_ABORT_KEY] as AbortController | undefined;
-  if (prevAbort) prevAbort.abort();
-  (globalThis as any)[POLL_ABORT_KEY] = new AbortController();
-}
-
-function getModuleAbortSignal(): AbortSignal {
-  return ((globalThis as any)[POLL_ABORT_KEY] as AbortController).signal;
-}
 
 const SubagentParams = Type.Object({
   agent: Type.String({
@@ -122,7 +108,7 @@ function watchAndDeliver(running: RunningSubagent): void {
   const send = notices.captureSender();
   if (!send) return;
   const { signal } = running.abortController = new AbortController();
-  const lifecycle = getModuleAbortSignal();
+  const lifecycle = moduleLifecycle.signal;
   // Shutdown must not start a turn on a stale pi.
   const silenced = () => signal.aborted || lifecycle.aborted;
   refreshWidget();
@@ -251,19 +237,10 @@ const runningSubagents = new Map<string, RunningSubagent>();
 // runningSubagents, nothing else may start another pi on the same transcript.
 const startingSessions = new Set<string>();
 
-// When this extension is loaded inside a subagent that itself spawns children
-// (e.g. a worker delegating to scout/researcher), `subagent-done.ts` runs in the
-// same process and needs to know whether this session still has children in
-// flight — so it can suppress auto-exit and keep the session open until they all
-// report back. Expose a live count through a process-global symbol that both
-// modules share. (subagent-done.ts reads it; if absent it assumes zero.)
-const RUNNING_CHILDREN_COUNT_KEY = Symbol.for("pi-subagents/running-children-count");
 /** Latest UI context, for the widget and model metadata. */
 let latestCtx: ExtensionContext | null = null;
 const notices = createNoticeDelivery(() => latestCtx);
-if (!INERT_COPY) {
-  (globalThis as any)[RUNNING_CHILDREN_COUNT_KEY] = () => notices.pendingChildren(runningSubagents.keys());
-}
+const moduleLifecycle = createModuleLifecycle(!INERT_COPY, () => notices.pendingChildren(runningSubagents.keys()));
 
 let requestWidgetRender: (() => void) | undefined;
 
@@ -463,6 +440,7 @@ export const __test__ = {
   deliverPendingQuestion,
   notify: notices.notify,
   resetNotices: notices.reset,
+  startSession: moduleLifecycle.startSession,
   resolveResultPresentation,
   watchSubagent,
   watchAndDeliver,
@@ -487,6 +465,8 @@ async function launchSubagent(
   artifactDir: string,
   opts: { signal?: AbortSignal; toolCallId?: string; thinking?: string } = {},
 ): Promise<RunningSubagent> {
+  // Capture before integration checks can suspend the launch across a session switch.
+  const signal = moduleLifecycle.operationSignal(opts.signal);
   const startTime = Date.now();
   const id = randomUUID().slice(0, 8);
   const claude = def.cli === "claude";
@@ -567,8 +547,9 @@ async function launchSubagent(
     const launch = await prepareChildLaunch(params.name, subagentSessionFile, cwd, loadout, {
       kind: "spawn", autoExit: !!def.autoExit, model: effectiveModel, thinking, skills: def.skills,
     });
+    signal.throwIfAborted();
     clearStaleMarkers(subagentSessionFile);
-    started = await startTracked(launch, fullTask, opts.signal);
+    started = await startTracked(launch, fullTask, signal);
   } finally {
     startingSessions.delete(sessionKey);
   }
@@ -620,9 +601,8 @@ function track<T>(work: Promise<T>): Promise<T> {
  * A failed hand-over, shutdown or cancellation
  * closes the pane rather than leave it untracked.
  */
-function startTracked(launch: AgentLaunch, message: string, cancel?: AbortSignal) {
+function startTracked(launch: AgentLaunch, message: string, signal: AbortSignal) {
   return track((async () => {
-    const signal = cancel ? AbortSignal.any([getModuleAbortSignal(), cancel]) : getModuleAbortSignal();
     signal.throwIfAborted();
     const started = await launchDeps.startAgent(launch, signal);
     try {
@@ -711,7 +691,7 @@ async function watchSubagent(
   deps: { wait?: typeof waitForExit; status?: typeof agentStatus; close?: (surface: string) => void | Promise<void> } = {},
 ): Promise<SubagentResult> {
   const { startTime, sessionFile } = running;
-  const supervision = AbortSignal.any([signal, getModuleAbortSignal()]);
+  const supervision = moduleLifecycle.operationSignal(signal);
   const nativeLoadout = running.native === "agy" ? readSubagentLoadout(sessionFile)?.native : undefined;
   const agy = nativeLoadout && observeAgy(sessionFile, nativeLoadout.run, nativeLoadout.autoExit);
   let preservePane = false;
@@ -822,23 +802,15 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         () => ctx.ui.notify("Could not check/install herdr's pi integration; run `herdr integration install pi` and restart pi sessions.", "warning"),
       );
     }
-    // pi runs multiple sessions in one process. A prior session's shutdown
-    // aborts the shared module poll-abort controller; install a fresh one so
-    // subagents spawned in this session aren't watched against a dead signal.
-    // See https://github.com/HazAT/pi-interactive-subagents/issues/5
-    const prevAbort = (globalThis as any)[POLL_ABORT_KEY] as AbortController | undefined;
-    if (!prevAbort || prevAbort.signal.aborted) {
-      (globalThis as any)[POLL_ABORT_KEY] = new AbortController();
-    }
+    moduleLifecycle.startSession();
   });
 
   notices.attach(pi);
 
   // Clean up on session shutdown
   pi.on("session_shutdown", async (event, ctx) => {
-    const moduleAbort = (globalThis as any)[POLL_ABORT_KEY] as AbortController | undefined;
     for (const agent of runningSubagents.values()) agent.abortController?.abort();
-    if (moduleAbort) moduleAbort.abort();
+    moduleLifecycle.endSession();
     runningSubagents.clear();
     notices.reset();
     // Let aborted launches and watchers close their panes before pi exits or switches sessions.
@@ -1037,7 +1009,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
           return fail(`Subagent "${name}" is still starting; message it once it has started.`);
         }
         // Capture this lifecycle before queueing: a session switch must not send into the next session.
-        const deliverySignal = signal ? AbortSignal.any([signal, getModuleAbortSignal()]) : getModuleAbortSignal();
+        const deliverySignal = moduleLifecycle.operationSignal(signal);
         return messageInOrder(sessionKey, deliverySignal, async () => {
           // Look up again after the preceding delivery: it may have resumed the child.
           const runningSession = [...runningSubagents.values()].find((r) => resolve(r.sessionFile) === sessionKey);

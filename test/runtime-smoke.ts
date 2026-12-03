@@ -265,7 +265,12 @@ test("an active module reload still aborts and replaces the previous controller"
     delete globals[controllerKey];
     // Re-evaluate the active entry point as /reload does, without a factory or real children.
     const entry = "../pi-extension/subagents/index.ts";
-    await import(`${entry}?reload-control=first`);
+    const first = await import(`${entry}?reload-control=first`);
+    let shutdown!: () => Promise<void>;
+    first.default({
+      on(event: string, handler: () => Promise<void>) { if (event === "session_shutdown") shutdown = handler; },
+      registerTool() {}, registerCommand() {}, registerMessageRenderer() {},
+    });
     const controller = globals[controllerKey];
     const count = globals[countKey];
     assert.ok(controller instanceof AbortController);
@@ -276,6 +281,8 @@ test("an active module reload still aborts and replaces the previous controller"
     assert.notEqual(globals[controllerKey], controller);
     assert.equal(globals[controllerKey].signal.aborted, false);
     assert.notEqual(globals[countKey], count);
+    await shutdown();
+    assert.equal(globals[controllerKey].signal.aborted, false, "an old shutdown cannot retire the replacement module");
   } finally {
     globals[controllerKey]?.abort();
     globals[controllerKey] = previousController;
