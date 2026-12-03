@@ -19,6 +19,9 @@ import type { NativeCli } from "./native-cli.ts";
 
 export type SeededSubagentSessionMode = "lineage-only" | "fork";
 
+export const isNativeSessionId = (id: unknown): id is string =>
+  typeof id === "string" && /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(id);
+
 /**
  * The active branch up to the turn that spawns the fork: the assistant message holding
  * the spawning tool call is left out, since its batch is unresolved. A run need not
@@ -91,9 +94,9 @@ export interface SubagentLoadout {
    * A Claude Code subagent's session id and model. Its session file is then only the base
    * of its sidecars: Claude keeps the transcript, and resumes it by this id.
    */
-  claude?: { session: string; model: string | null };
+  claude?: { session: string; model: string | null; thinking?: string | null };
   /** The CLI owns its transcript and assigns the session ID, recorded separately. */
-  native?: { kind: NativeCli; model: string | null; run: string; autoExit: boolean };
+  native?: { kind: NativeCli; model: string | null; thinking?: string | null; run: string; autoExit: boolean };
 }
 
 /** Path of the loadout sidecar written next to a subagent session file. */
@@ -134,9 +137,11 @@ export function readSubagentLoadout(sessionFile: string): SubagentLoadout | null
       (parsed.systemPromptMode === null || parsed.systemPromptMode === "append" || parsed.systemPromptMode === "replace") &&
       (parsed.spawnable === null || (Array.isArray(parsed.spawnable) && parsed.spawnable.every((name: unknown) => typeof name === "string"))) &&
       (parsed.interactive === undefined || typeof parsed.interactive === "boolean") &&
-      (parsed.claude === undefined || (typeof parsed.claude?.session === "string" && isNullableString(parsed.claude.model))) &&
+      (parsed.claude === undefined || (typeof parsed.claude?.session === "string" && isNullableString(parsed.claude.model) &&
+        (parsed.claude.thinking === undefined || isNullableString(parsed.claude.thinking)))) &&
       (parsed.native === undefined || (parsed.claude === undefined &&
         (parsed.native?.kind === "agy" || parsed.native?.kind === "codex") && isNullableString(parsed.native.model) &&
+        (parsed.native.thinking === undefined || isNullableString(parsed.native.thinking)) &&
         typeof parsed.native.run === "string" && typeof parsed.native.autoExit === "boolean"));
     return valid ? (parsed as SubagentLoadout) : null;
   } catch {

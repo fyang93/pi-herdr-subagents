@@ -34,7 +34,7 @@ const answer = () => {
 const start = async (autoExit: boolean, session?: string) => {
   const native = { kind: "codex" as const, model: process.env.CODEX_E2E_MODEL || null, autoExit, run: randomUUID() };
   writeSubagentLoadout(base, { native, agent: null, toolAllowlist: null, systemPromptMode: null, identity: null, spawnable: null, cwd, agentDir: null });
-  return startAgent({ name, cwd, ...nativeLaunch(native, base, session, cwd) });
+  return startAgent({ name, cwd, ...nativeLaunch(native, base, session) });
 };
 const watch = (session: string) => waitForExit(started!.agent, AbortSignal.any([controller.signal, AbortSignal.timeout(60_000)]), {
   interval: 250, sessionFile: base, session, exitGrace: 1000, useAnswerOnExit: true,

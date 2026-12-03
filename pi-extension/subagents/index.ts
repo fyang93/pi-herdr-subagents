@@ -23,6 +23,7 @@ import {
   startAgent,
   promptAgent,
   promptCodexAgent,
+  reportAgySession,
   findSessionAgent,
   type AgentLaunch,
   waitForExit,
@@ -57,6 +58,7 @@ import {
   type SubagentLoadout,
 } from "./session.ts";
 import { nativeLaunch, nativeSessionId, type NativeCli } from "./native-cli.ts";
+import { observeAgy } from "./agy-observer.ts";
 
 /** This file, and its directory `pi-extension/subagents`. https://github.com/nodejs/node/issues/37845 */
 const EXTENSION_FILE = fileURLToPath(import.meta.url);
@@ -235,6 +237,7 @@ interface RunningSubagent {
   /** Settles once the watcher has reported the subagent and cleaned up after it. */
   watching?: Promise<unknown>;
   completing?: boolean;
+  agyDelivering?: boolean;
   codexDelivering?: boolean;
   /** Delivered question files whose deletion failed; retried without sending twice. */
   questionCleanup?: Set<string>;
@@ -381,9 +384,10 @@ const shellQuote = (value: string) => `'${value.replace(/'/g, `'\\''`)}'`;
  * identity, and the hooks that write its `.exit` marker (see claude-hook.ts).
  */
 function claudeArgs(loadout: SubagentLoadout, sessionFile: string, opts: { autoExit: boolean; resume: boolean }): string[] {
-  const { session, model } = loadout.claude!;
+  const { session, model, thinking } = loadout.claude!;
   const args = [opts.resume ? "--resume" : "--session-id", session, "--dangerously-skip-permissions"];
   if (model) args.push("--model", model);
+  if (thinking && ["low", "medium", "high", "xhigh", "max"].includes(thinking)) args.push("--effort", thinking);
   if (loadout.identity && loadout.systemPromptMode) {
     // Passed as a file: herdr refuses agent arguments with line breaks.
     const identityFile = `${sessionFile}.identity.md`;
@@ -463,6 +467,17 @@ async function steerLive(running: RunningSubagent, message: string, signal?: Abo
   if (finishing()) {
     while (!reported) await delay(100, undefined, { signal });
     return null;
+  }
+  if (running.native === "agy") {
+    // The observer invalidates the old answer when agy actually forwards a
+    // new message, not when Herdr merely pastes it into the composer.
+    running.agyDelivering = true;
+    try {
+      await launchDeps.promptAgent(running.herdrName, message, signal);
+      return steeredResult(running);
+    } catch (error: any) {
+      return fail(`Failed to deliver message to subagent "${running.name}": ${error?.message ?? String(error)}`);
+    } finally { running.agyDelivering = false; }
   }
   if (running.native === "codex") {
     // Hold auto-close while Codex acknowledges Run/Steer. Once terminal input
@@ -590,7 +605,7 @@ async function launchSubagent(
   // External CLIs accept their own model names and do not inherit Pi's model.
   const effectiveModel = claude ? selectedModel?.replace(/^anthropic\//, "") :
     selectedModel ?? (!def.cli && ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined);
-  const thinking = def.thinking ?? opts.thinking;
+  const thinking = def.cli ? def.thinking : def.thinking ?? opts.thinking;
   const interactive = def.interactive ?? !def.autoExit;
   const cwd = params.cwd ? resolve(ctx.cwd, params.cwd) : def.cwd ? resolve(getAgentDir(), def.cwd) : ctx.cwd;
   // cwd changes the start directory, not the parent's config/extensions directory.
@@ -646,7 +661,7 @@ async function launchSubagent(
     // Snapshot the loadout so resume preserves identity and tool restrictions.
     const loadout: SubagentLoadout = {
       agent: params.agent,
-      // Pi's tools, skills, thinking and delegation do not apply to external CLIs.
+      // Pi's tools, skills and delegation do not apply to external CLIs.
       toolAllowlist: def.cli ? null : buildSubagentToolAllowlist(def.tools, { grantSpawning: !!def.subagentAgents?.length }),
       systemPromptMode: systemPromptMode ?? null,
       identity: identityInSystemPrompt ? identity : null,
@@ -655,13 +670,13 @@ async function launchSubagent(
       cwd,
       // Freeze the config dir so resume never follows a parent's later switch.
       agentDir,
-      ...(claude ? { claude: { session: sessionUuid, model: effectiveModel ?? null } } : {}),
-      ...(native ? { native: { kind: native, model: effectiveModel ?? null, run: randomUUID(), autoExit: !!def.autoExit } } : {}),
+      ...(claude ? { claude: { session: sessionUuid, model: effectiveModel ?? null, thinking: thinking ?? null } } : {}),
+      ...(native ? { native: { kind: native, model: effectiveModel ?? null, thinking: thinking ?? null, run: randomUUID(), autoExit: !!def.autoExit } } : {}),
     };
     writeSubagentLoadout(subagentSessionFile, loadout);
     let launch: AgentLaunch;
     if (loadout.native) {
-      launch = { name: params.name, cwd, ...nativeLaunch(loadout.native, subagentSessionFile, undefined, cwd) };
+      launch = { name: params.name, cwd, ...nativeLaunch(loadout.native, subagentSessionFile) };
     } else if (claude) {
       launch = { name: params.name, kind: "claude", args: claudeArgs(loadout, subagentSessionFile, { autoExit: !!def.autoExit, resume: false }), env: {}, cwd };
     } else {
@@ -706,10 +721,14 @@ let integrationReady: Promise<unknown> = Promise.resolve();
 const leftOpen: string[] = [];
 
 /** Close a subagent's pane; one that stays open is reported at shutdown, as it may still be working. */
-async function closeOrReport(name: string, surface: string, close?: (surface: string) => void | Promise<void>, session?: string): Promise<void> {
-  try { await closePane(surface, close ?? ((pane) => closeSurface(pane, session))); } catch (error) {
+async function closeOrReport(name: string, surface: string, close?: (surface: string) => void | Promise<void>, session?: string): Promise<boolean> {
+  try {
+    await closePane(surface, close ?? ((pane) => closeSurface(pane, session)));
+    return true;
+  } catch (error) {
     console.warn(`Could not close subagent pane ${surface}: ${error}`);
     leftOpen.push(`${name} (herdr pane ${surface})`);
+    return false;
   }
 }
 
@@ -741,7 +760,7 @@ function startTracked(launch: AgentLaunch, message: string, cancel?: AbortSignal
       let session: string | undefined;
       if (launch.kind === "pi") session = resolve(launch.env.PI_SUBAGENT_SESSION);
       else if (launch.kind === "claude") session = launch.args[1];
-      else session = nativeSessionId(launch.env.PI_SUBAGENT_NATIVE_BASE);
+      else if (launch.kind === "codex") session = nativeSessionId(launch.env.PI_SUBAGENT_NATIVE_BASE);
       await closeOrReport(launch.name, started.surface, undefined, session);
       throw error;
     }
@@ -875,10 +894,13 @@ async function watchSubagent(
   deps: { wait?: typeof waitForExit; status?: typeof agentStatus; close?: (surface: string) => void | Promise<void> } = {},
 ): Promise<SubagentResult> {
   const { startTime, sessionFile } = running;
+  const supervision = AbortSignal.any([signal, getModuleAbortSignal()]);
+  const nativeLoadout = running.native === "agy" ? readSubagentLoadout(sessionFile)?.native : undefined;
+  const agy = nativeLoadout && observeAgy(sessionFile, nativeLoadout.run, nativeLoadout.autoExit);
   let preservePane = false;
 
   try {
-    const result = await (deps.wait ?? waitForExit)(running.herdrName, AbortSignal.any([signal, getModuleAbortSignal()]), {
+    const result = await (deps.wait ?? waitForExit)(running.herdrName, supervision, {
       interval: 1000,
       sessionFile,
       session: running.native ? () => ownSession(running) : ownSession(running),
@@ -888,6 +910,11 @@ async function watchSubagent(
         exitGrace: 1000, useAnswerOnExit: true, identityTimeout: 60_000,
         isReady: () => currentNativeMarker(sessionFile, "native-ready"),
       } : {}),
+      ...(agy ? {
+        observe: (pane) => agy.tick(pane, (surface, id) => reportAgySession(surface, id, supervision)),
+        isReplaced: agy.isReplaced,
+        holdExit: () => !!running.agyDelivering || agy.holdExit(),
+      } : running.native === "agy" ? { holdExit: () => !!running.agyDelivering } : {}),
       ...(running.native === "codex" ? {
         holdExit: () => !!running.codexDelivering,
         isReplaced: () => currentNativeMarker(sessionFile, "codex-detached"),
@@ -925,7 +952,10 @@ async function watchSubagent(
     const subagentSessionId = running.native ? nativeSessionId(sessionFile) : running.claudeSession ?? getSessionId(sessionFile);
 
     // A completion receipt does not grant ownership of a pane now hosting another session.
-    if (!preservePane) await closeOrReport(running.name, running.surface, deps.close, ownSession(running));
+    if (!preservePane && await closeOrReport(running.name, running.surface, deps.close, ownSession(running)) && agy) {
+      try { rmSync(agy.log, { force: true }); }
+      catch (error) { console.warn(`Could not remove agy log ${agy.log}: ${error}`); }
+    }
     for (const marker of [".exit", ".exiting"]) {
       try { rmSync(sessionFile + marker, { force: true }); }
       catch (error) { console.warn(`Could not remove subagent marker ${sessionFile + marker}: ${error}`); }
@@ -944,7 +974,8 @@ async function watchSubagent(
     };
   } catch (err: any) {
     running.completing = true;
-    if (!preservePane && !(running.native === "codex" && currentNativeMarker(sessionFile, "codex-detached"))) {
+    if (!preservePane && (!agy || (supervision.aborted && !agy.isReplaced())) &&
+        !(running.native === "codex" && currentNativeMarker(sessionFile, "codex-detached"))) {
       // Cancelled before the watcher saw a move or another session in the pane: look again, to close
       // the pane where the agent is now, and never one now hosting another session.
       const found = await (deps.status ?? agentStatus)(running.herdrName);
@@ -1289,7 +1320,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
             let launch: AgentLaunch;
             if (loadout.native) {
               resumedLoadout.native = { ...loadout.native, run: randomUUID(), autoExit: true };
-              launch = { name, cwd, ...nativeLaunch(resumedLoadout.native, sessionPath, nativeSession, cwd) };
+              launch = { name, cwd, ...nativeLaunch(resumedLoadout.native, sessionPath, nativeSession) };
             } else if (claudeSession) {
               launch = { name, kind: "claude", args: claudeArgs(loadout, sessionPath, { autoExit: true, resume: true }), env: {}, cwd };
             } else {

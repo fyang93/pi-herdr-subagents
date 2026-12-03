@@ -12,7 +12,6 @@ import { visibleWidth } from "@earendil-works/pi-tui";
 import { initTheme, parseSessionEntries } from "@earendil-works/pi-coding-agent";
 import { setTimeout as delay } from "node:timers/promises";
 import * as subagentsModule from "../pi-extension/subagents/index.ts";
-import { installNativeHooks } from "../pi-extension/subagents/native-cli.ts";
 
 import {
   getSessionId,
@@ -646,6 +645,15 @@ describe("subagent discovery", () => {
 
       const loadedFalse = testApi.loadAgentDefaults("interactive-false-test-agent");
       assert.equal(loadedFalse?.interactive, false);
+    });
+  });
+
+  it("parses shared thinking profiles and ignores unsupported effort levels", async () => {
+    await withIsolatedAgentEnv(async ({ projectAgentsDir }) => {
+      writeAgentFile(projectAgentsDir, "thinking-valid", ["name: thinking-valid", "thinking: xhigh"].join("\n"));
+      writeAgentFile(projectAgentsDir, "thinking-invalid", ["name: thinking-invalid", "thinking: turbo"].join("\n"));
+      assert.equal(testApi.loadAgentDefaults("thinking-valid")?.thinking, "xhigh");
+      assert.equal(testApi.loadAgentDefaults("thinking-invalid")?.thinking, undefined);
     });
   });
 
@@ -2008,7 +2016,7 @@ describe("tool registration", () => {
     try {
       await withIsolatedAgentEnv(async ({ projectDir, projectAgentsDir }) => {
         Object.assign(process.env, { HERDR_ENV: "1", HERDR_PANE_ID: "w1:p1" });
-        writeAgentFile(projectAgentsDir, "reviewer", "name: reviewer\ncli: claude\nmodel: anthropic/claude-sonnet-4-5\nauto-exit: true\nsystem-prompt: append\ntools: read\nskills: x", "You review code.");
+        writeAgentFile(projectAgentsDir, "reviewer", "name: reviewer\ncli: claude\nmodel: anthropic/claude-sonnet-4-5\nthinking: high\nauto-exit: true\nsystem-prompt: append\ntools: read\nskills: x", "You review code.");
         const launches: any[] = [], prompts: string[][] = [];
         deps.startAgent = async (launch: any) => { launches.push(launch); return { surface: "w1:p2", agent: "reviewer" }; };
         deps.promptAgent = async (agent: string, text: string) => { prompts.push([agent, text]); };
@@ -2027,7 +2035,8 @@ describe("tool registration", () => {
         const { claude } = readSubagentLoadout(sessionFile)!;
         assert.equal(launch.kind, "claude");
         assert.deepEqual(launch.env, {}, "nothing marks a nested pi as a subagent");
-        assert.deepEqual(launch.args.slice(0, 5), ["--session-id", claude!.session, "--dangerously-skip-permissions", "--model", "claude-sonnet-4-5"]);
+        assert.deepEqual(launch.args.slice(0, 7), ["--session-id", claude!.session, "--dangerously-skip-permissions", "--model", "claude-sonnet-4-5", "--effort", "high"]);
+        assert.equal(claude!.thinking, "high");
         assert.equal(launch.args[launch.args.indexOf("--append-system-prompt-file") + 1], `${sessionFile}.identity.md`);
         assert.equal(readFileSync(`${sessionFile}.identity.md`, "utf8"), "You review code.");
         const settings = JSON.parse(launch.args[launch.args.indexOf("--settings") + 1]);
@@ -2046,6 +2055,7 @@ describe("tool registration", () => {
         const resumed = await tool("subagent_message").execute("call", { name: "reviewer", message: "one more" }, undefined, undefined, ctx);
         assert.equal(resumed.details.sessionId, claude!.session);
         assert.deepEqual(launches[1].args.slice(0, 2), ["--resume", claude!.session]);
+        assert.equal(launches[1].args[launches[1].args.indexOf("--effort") + 1], "high");
         assert.deepEqual(prompts[2], ["reviewer", "one more"]);
       });
     } finally {
@@ -2064,11 +2074,7 @@ describe("tool registration", () => {
           const key = kind === "agy" ? "HOME" : "CODEX_HOME";
           const nativeHome = mkdtempSync(join(tmpdir(), "subagent-native-home-"));
           Object.assign(process.env, { HERDR_ENV: "1", HERDR_PANE_ID: "w1:p1", [key]: nativeHome });
-          if (kind === "agy") {
-            delete process.env.ANTIGRAVITY_CLI_CONFIG_DIR;
-            installNativeHooks();
-          }
-          writeAgentFile(projectAgentsDir, "reviewer", `name: reviewer\ncli: ${kind}\nauto-exit: true\nsystem-prompt: replace\nsession-mode: fork\ntools: read`, "You review code.");
+          writeAgentFile(projectAgentsDir, "reviewer", `name: reviewer\ncli: ${kind}\nmodel: ${kind === "agy" ? "gemini-4-hydrogen-high" : "gpt-6.1-sol"}\nthinking: high\nauto-exit: true\nsystem-prompt: replace\nsession-mode: fork\ntools: read`, "You review code.");
           const launches: Parameters<typeof deps.startAgent>[0][] = [], prompts: string[][] = [];
           deps.startAgent = async (launch) => { launches.push(launch); return { surface: "w1:p2", agent: "reviewer" }; };
           deps.promptAgent = async (agent, text) => { prompts.push([agent, text]); };
@@ -2086,9 +2092,14 @@ describe("tool registration", () => {
           const base = spawned.details.sessionFile;
           const [launch] = launches;
           assert.equal(launch.kind, kind);
-          assert.equal(launch.env.PI_SUBAGENT_NATIVE_BASE, base);
-          if (kind === "agy") assert.deepEqual(launch.args, []);
-          else assert.deepEqual(launch.args, ["-c", "check_for_update_on_startup=false"]);
+          if (kind === "agy") {
+            assert.equal(launch.env.PI_SUBAGENT_NATIVE_BASE, "");
+            assert.equal(launch.args[0], "--log-file");
+            assert.deepEqual(launch.args.slice(2), ["--model", "gemini-4-hydrogen-high", "--effort", "high"]);
+          } else {
+            assert.equal(launch.env.PI_SUBAGENT_NATIVE_BASE, base);
+            assert.deepEqual(launch.args, ["-c", "check_for_update_on_startup=false", "-c", "model_reasoning_effort=high", "--model", "gpt-6.1-sol"]);
+          }
           assert.equal(existsSync(base), false, "the child owns the transcript");
           assert.match(prompts[0][1], /You review code\.[\s\S]*review it/);
 
@@ -2115,8 +2126,15 @@ describe("tool registration", () => {
           const resumed = await message("one more");
           assert.equal(resumed.details.sessionId, nativeId);
           assert.deepEqual(ids, [nativeId]);
-          assert.deepEqual(launches[1].args, kind === "agy" ? ["--conversation", nativeId] : ["resume", nativeId, ...launch.args]);
-          assert.notEqual(launches[1].env.PI_SUBAGENT_NATIVE_RUN, launch.env.PI_SUBAGENT_NATIVE_RUN);
+          if (kind === "agy") {
+            const [flag, id, logFlag, log, ...model] = launches[1].args;
+            assert.deepEqual([flag, id, logFlag], ["--conversation", nativeId, "--log-file"]);
+            assert.notEqual(log, launch.args[1]);
+            assert.deepEqual(model, launch.args.slice(2));
+          } else {
+            assert.deepEqual(launches[1].args, ["resume", nativeId, ...launch.args]);
+            assert.notEqual(launches[1].env.PI_SUBAGENT_NATIVE_RUN, launch.env.PI_SUBAGENT_NATIVE_RUN);
+          }
           assert.deepEqual(prompts[2], ["reviewer", "one more"]);
         });
       } finally {

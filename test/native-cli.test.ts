@@ -1,16 +1,14 @@
 import "./isolate.ts";
 import { it, type TestContext } from "node:test";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
-import { installNativeHooks, nativeLaunch, nativeSessionId, type NativeCli } from "../pi-extension/subagents/native-cli.ts";
+import { nativeLaunch, nativeSessionId, type NativeCli } from "../pi-extension/subagents/native-cli.ts";
+import { observeAgy } from "../pi-extension/subagents/agy-observer.ts";
 import { readSubagentLoadout, writeSubagentLoadout } from "../pi-extension/subagents/session.ts";
 import { codexPromptHash, codexReceipt, observeCodex } from "../pi-extension/subagents/codex-bridge.ts";
 
-const hook = fileURLToPath(new URL("../pi-extension/subagents/native-cli.ts", import.meta.url));
 const id = "ccd0a168-da59-4cc1-89e2-5218333a3d27";
 const other = "b83ec276-f30f-460d-a316-aed38aae0c84";
 const readJson = (path: string) => JSON.parse(readFileSync(path, "utf8"));
@@ -32,39 +30,20 @@ function fixture(t: TestContext, kind: NativeCli, autoExit: boolean) {
     if (previousAgy === undefined) delete process.env.ANTIGRAVITY_CLI_CONFIG_DIR; else process.env.ANTIGRAVITY_CLI_CONFIG_DIR = previousAgy;
     rmSync(dir, { recursive: true, force: true });
   });
-  const runHook = (event: string, input: object, run = native.run) => execFileSync(process.execPath, [hook, kind, event], {
-    env: { ...process.env, PI_SUBAGENT_NATIVE_BASE: base, PI_SUBAGENT_NATIVE_RUN: run },
-    input: JSON.stringify(input), encoding: "utf8",
-  }).trim();
-  return { dir, configDir, base, native, loadout, runHook };
+  return { dir, configDir, base, native, loadout };
 }
 
-it("installs agy hooks idempotently and detects stale or disabled hooks", t => {
-  const { dir, configDir, base, native } = fixture(t, "agy", true);
+it("launches and resumes agy with a private log and never reads or updates hooks.json", t => {
+  const { configDir, base, native } = fixture(t, "agy", true);
   const file = join(configDir, "hooks.json");
-  const custom = { Stop: [{ type: "command", command: "existing-hook" }] };
-  writeFileSync(file, JSON.stringify({ custom }));
-  assert.throws(() => nativeLaunch(native, base), /Missing agy result hooks/);
-  assert.equal(installNativeHooks(), file);
-  const installed = readJson(file);
-  assert.deepEqual(installed.custom, custom);
-  const stale = readJson(file);
-  const entry = stale["pi-herdr-subagents"].Stop[0];
-  entry.command = entry.command.replace(/^'[^']+'/u, "'/old/node'");
-  writeFileSync(file, JSON.stringify(stale));
-  assert.throws(() => nativeLaunch(native, base), /Missing agy result hooks/);
-  installNativeHooks();
-  installNativeHooks();
-  assert.deepEqual(readJson(file), installed);
-  assert.deepEqual(nativeLaunch({ ...native, model: "cli-model" }, base, id).args, ["--conversation", id, "--model", "cli-model"]);
-  assert.throws(() => nativeLaunch(native, base, undefined, dir), /hooks inside the agent's writable workspace/);
-  const disabled = readJson(file);
-  disabled["pi-herdr-subagents"].enabled = false;
-  writeFileSync(file, JSON.stringify(disabled));
-  assert.throws(() => nativeLaunch(native, base), /Missing agy result hooks/);
-  writeFileSync(file, "invalid json");
-  assert.throws(() => installNativeHooks(), SyntaxError);
-  assert.equal(readFileSync(file, "utf8"), "invalid json");
+  writeFileSync(file, "opaque user config");
+  const launch = nativeLaunch({ ...native, thinking: "minimal" }, base);
+  assert.deepEqual(launch.args, ["--log-file", `${base}.agy-${native.run}.log`]);
+  assert.equal(statSync(launch.args[1]).mode & 0o777, 0o600);
+  assert.equal(launch.env.PI_SUBAGENT_NATIVE_BASE, "", "disable any leftover legacy result hook for this pane");
+  assert.deepEqual(nativeLaunch({ ...native, run: "resume", model: "cli-model", thinking: "high" }, base, id).args,
+    ["--conversation", id, "--log-file", `${base}.agy-resume.log`, "--model", "cli-model", "--effort", "high"]);
+  assert.equal(readFileSync(file, "utf8"), "opaque user config");
 });
 
 it("launches and resumes Codex without installing hooks or changing its config", t => {
@@ -72,47 +51,59 @@ it("launches and resumes Codex without installing hooks or changing its config",
   const file = join(dir, "hooks.json");
   const existing = { hooks: { SessionStart: [{ hooks: [{ type: "command", command: "herdr-state session" }] }] } };
   writeFileSync(file, JSON.stringify(existing));
-  const first = nativeLaunch(native, base);
-  const resumed = nativeLaunch({ ...native, run: "another-run", model: "cli-model" }, base, id);
-  assert.deepEqual(first.args, ["-c", "check_for_update_on_startup=false"]);
+  const first = nativeLaunch({ ...native, thinking: "high" }, base);
+  const resumed = nativeLaunch({ ...native, run: "another-run", model: "cli-model", thinking: "high" }, base, id);
+  assert.deepEqual(first.args, ["-c", "check_for_update_on_startup=false", "-c", "model_reasoning_effort=high"]);
   assert.deepEqual(resumed.args, ["resume", id, ...first.args, "--model", "cli-model"]);
+  assert.deepEqual(nativeLaunch({ ...native, thinking: "max" }, base).args, ["-c", "check_for_update_on_startup=false"]);
   assert.equal(resumed.env.PI_SUBAGENT_NATIVE_RUN, "another-run");
   assert.equal(resumed.env.CODEX_HOME, dir);
   assert.deepEqual(readJson(file), existing);
 });
 
-it("uses agy's real conversation id and returns only the current turn's final text when fully idle", t => {
-  const { dir, base, runHook } = fixture(t, "agy", true);
+it("observes only agy's exact resumed session, waits through tools and invalidates a stale answer on follow-up", async t => {
+  const { dir, base, native } = fixture(t, "agy", false);
   const logs = join(dir, ".gemini", "antigravity-cli", "brain", id, ".system_generated", "logs");
   mkdirSync(logs, { recursive: true });
-  const transcriptPath = join(logs, "transcript.jsonl");
-  const full = join(logs, "transcript_full.jsonl");
-  const data = { conversationId: id, transcriptPath };
-  const planner = (content: string, status = "DONE") => ({ type: "PLANNER_RESPONSE", source: "MODEL", status, content });
-  const input = { type: "USER_INPUT", content: "task" };
-  const put = (file: string, steps: object[]) => writeFileSync(file, steps.map(step => JSON.stringify(step)).join("\n"));
-  put(full, [planner("old reply"), input, planner("full reply"), planner("partial", "GENERATING")]);
-  put(transcriptPath, [input, planner("truncated reply")]);
-  assert.equal(runHook("SessionStart", data), "{}");
-  assert.equal(nativeSessionId(base), id);
-  assert.equal(runHook("Stop", { ...data, fullyIdle: false }), '{"decision":"stop"}');
-  assert.equal(existsSync(base + ".exit"), false);
-  runHook("Stop", { ...data, fullyIdle: true, conversationId: other });
-  runHook("Stop", { ...data, fullyIdle: true }, "stale-run");
-  assert.equal(existsSync(base + ".exit"), false, "other sessions and invocations cannot complete this run");
-  runHook("Stop", { ...data, fullyIdle: true, terminationReason: "NO_TOOL_CALL" });
-  assert.deepEqual(readJson(base + ".exit"), { type: "done", summary: "full reply" });
-  rmSync(base + ".exit");
-  put(full, [planner("old reply"), input]);
-  put(transcriptPath, [planner("old reply"), input]);
-  runHook("Stop", { ...data, fullyIdle: true, terminationReason: "ERROR", error: "provider error" });
-  assert.deepEqual(readJson(base + ".exit"), { type: "error", errorMessage: "provider error" });
-});
+  const transcript = join(logs, "transcript_full.jsonl");
+  const input = { type: "USER_INPUT", status: "DONE" };
+  const reply = (content: string) => ({ type: "PLANNER_RESPONSE", source: "MODEL", status: "DONE", content });
+  const put = (...steps: object[]) => writeFileSync(transcript, steps.map((step, step_index) => JSON.stringify({ ...step, step_index })).join("\n"));
+  put(input, reply("previous turn"));
+  const launch = nativeLaunch(native, base, id);
+  const observer = observeAgy(base, native.run, false)!;
+  const log = (text: string) => appendFileSync(launch.args[3], `I1203 09:07:15.780427     819 conversation_manager.go:1234] ${text}\n`);
+  const prompt = () => log(`Forwarding user message to conversation ${id} (items=1, media=0)`);
+  const reports: string[][] = [];
+  const report = async (pane: string, session: string) => { reports.push([pane, session]); };
+  const tick = (status: string, now: number) => observer.tick({ status, pane: "w1:p2", session: null }, report, now);
 
-it("rejects agy's unsupported config-directory override", t => {
-  const { dir } = fixture(t, "agy", true);
-  process.env.ANTIGRAVITY_CLI_CONFIG_DIR = join(dir, "elsewhere");
-  assert.throws(() => installNativeHooks(), /does not change where agy reads hooks/);
+  log(`Streaming conversation ${id}`);
+  prompt();
+  await tick("done", 0);
+  await tick("done", 1000);
+  assert.deepEqual(reports, [["w1:p2", id]]);
+  assert.equal(nativeSessionId(base), id);
+  assert.equal(existsSync(base + ".answer"), false, "resume cannot return the previous turn");
+  put(input, reply("previous turn"), input, reply("interim"), { type: "GENERIC", status: "DONE" });
+  await tick("working", 2000);
+  await tick("blocked", 3000);
+  await tick("done", 4000);
+  assert.equal(existsSync(base + ".answer"), false, "no answer after a tool without a later final response");
+  put(input, reply("previous turn"), input, reply("interim"), { type: "GENERIC", status: "DONE" }, reply("final"));
+  await tick("working", 5000);
+  await tick("done", 6000);
+  assert.equal(existsSync(base + ".answer"), false, "wait for a settled status");
+  await tick("done", 7000);
+  assert.deepEqual(readJson(base + ".answer"), { type: "done", summary: "final" });
+  prompt();
+  const adopted = observeAgy(base, native.run, false)!;
+  await adopted.tick("exited", report, 8000);
+  assert.equal(existsSync(base + ".answer"), false, "an accepted follow-up invalidates the old result even after a parent restart");
+  log(`Streaming conversation ${other}`);
+  await tick("done", 9000);
+  assert.equal(observer.isReplaced(), true);
+  assert.equal(nativeSessionId(base), id, "do not take over the user's replacement session");
 });
 
 it("observes only Codex's selected thread and clears the interactive answer on a new turn or interrupt", t => {

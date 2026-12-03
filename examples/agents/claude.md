@@ -3,6 +3,7 @@ name: claude
 description: Self-driving Claude Code session for deep investigation, experimentation, and code exploration
 cli: claude
 model: opus
+thinking: medium
 system-prompt: append
 auto-exit: true
 ---

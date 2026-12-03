@@ -254,6 +254,11 @@ export async function promptAgent(agent: string, text: string, signal?: AbortSig
   await herdrAsync(["agent", "prompt", agent, text], { signal });
 }
 
+/** Report the session that this pane's agy process actually opened. */
+export async function reportAgySession(pane: string, id: string, signal?: AbortSignal): Promise<void> {
+  await herdrAsync(["pane", "report-agent-session", pane, "--source", "herdr:antigravity_cli", "--agent", "agy", "--agent-session-id", id], { signal });
+}
+
 /** Terminal delivery alone is not confirmation: wait for this exact input's RPC receipt. */
 export async function promptCodexAgent(agent: string, base: string, text: string, signal?: AbortSignal): Promise<void> {
   const native = readSubagentLoadout(base)?.native;
@@ -439,6 +444,8 @@ export async function waitForExit(
     /** Require an initial native identity report, so a broken backend can't hang forever. */
     identityTimeout?: number;
     isReady?: () => boolean;
+    /** Refresh a native CLI's result markers using a fresh Herdr status each tick. */
+    observe?: (pane: Awaited<ReturnType<typeof agentStatus>>) => void | string | Promise<void | string>;
     /** A native pane switched threads without emitting a separate Herdr session change. */
     isReplaced?: () => boolean;
     /** Don't close a native TUI during a prompt delivery handshake. */
@@ -468,21 +475,21 @@ export async function waitForExit(
         identitySeen ||= options.isReady ? options.isReady() : !!expectedSession();
         if (!identitySeen && Date.now() >= identityDeadline) return {
           reason: "error", exitCode: 1,
-          errorMessage: `Agent ${agent} did not report a session ID; check its native CLI setup.`,
+          errorMessage: options.observe ? `Could not identify agy session ${agent} from its log; the pane was left open.` :
+            `Agent ${agent} did not report a session ID; check its native CLI setup.`,
+          ...(options.observe ? { preservePane: true } : {}),
         };
       }
-      const marker = readExitSidecar(options.sessionFile);
-      if (options.isReplaced?.()) return {
-        ...(marker ?? readExitSidecar(options.sessionFile, ".answer") ?? {
-          reason: "interrupted" as const, exitCode: 1, errorMessage: `Agent ${agent} switched sessions.`,
-        }),
-        preservePane: true,
-      };
-      markerSince = marker ? markerSince ?? Date.now() : undefined;
+      let marker = readExitSidecar(options.sessionFile);
       let moved = false;
-      if (check || !live || exitedBefore || marker || Date.now() - lastCheck >= 15_000) {
+      if (options.observe || check || !live || exitedBefore || marker || Date.now() - lastCheck >= 15_000) {
         check = false;
         found = await agentStatus(agent, signal);
+        if (options.observe) {
+          const errorMessage = await options.observe(found);
+          if (errorMessage) return { reason: "error", exitCode: 1, errorMessage, preservePane: true };
+          marker = readExitSidecar(options.sessionFile);
+        }
         const expected = expectedSession();
         if (found && found !== "exited" && expected && found.session && found.session !== expected) {
           return {
@@ -501,6 +508,13 @@ export async function waitForExit(
         }
       }
       if (signal.aborted) throw aborted();
+      if (options.isReplaced?.()) return {
+        ...(marker ?? readExitSidecar(options.sessionFile, ".answer") ?? {
+          reason: "interrupted" as const, exitCode: 1, errorMessage: `Agent ${agent} switched sessions.`,
+        }),
+        preservePane: true,
+      };
+      markerSince = marker ? markerSince ?? Date.now() : undefined;
       // Even after the grace period, check session ownership before allowing pane cleanup.
       if (found === "exited") {
         // Pi writes its marker just before exiting; look once more before calling it an interruption.

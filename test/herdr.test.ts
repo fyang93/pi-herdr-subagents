@@ -272,6 +272,17 @@ it("fails a native launch when no session identity arrives before the readiness 
   assert.match(result.errorMessage!, /did not report a session ID/);
 });
 
+it("keeps an unrecognized agy pane open at the identity deadline", async () => {
+  reply("agent", { result: { agent: { pane_id: "w1:p9", agent_status: "idle" } } });
+  const result = await herdr.waitForExit("agy", AbortSignal.timeout(1000), {
+    interval: 1, sessionFile: join(dir, "missing-agy-id"), session: () => undefined,
+    identityTimeout: 40, observe: () => {},
+  });
+  assert.equal(result.reason, "error");
+  assert.equal(result.preservePane, true);
+  assert.match(result.errorMessage!, /Could not identify agy session/);
+});
+
 it("does not close Codex on a completion revoked while a follow-up is being accepted", async () => {
   const base = join(dir, "codex-follow-up");
   const file = base + ".exit";

@@ -9,12 +9,13 @@ import { parseEnv } from "node:util";
 import type { NativeCli } from "./native-cli.ts";
 
 type SubagentSessionMode = "standalone" | "lineage-only" | "fork";
+export type ThinkingProfile = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
 
 interface AgentDefaults {
   model?: string;
   tools?: string | string[];
   skills?: string;
-  thinking?: string;
+  thinking?: ThinkingProfile;
   /**
    * A non-empty list grants this agent the subagent spawning toolset and limits
    * it to spawning the listed agents — this, not the `tools` list, grants
@@ -126,7 +127,7 @@ function parseAgentDefinition(content: string, fallbackName: string): AgentDefin
     tools: Array.isArray(frontmatter.tools) ? frontmatter.tools.map(String) : field("tools"),
     systemPromptMode: oneOf(field("system-prompt"), ["append", "replace"] as const),
     skills: field("skill") ?? (typeof frontmatter.skills === "boolean" ? undefined : field("skills")),
-    thinking: field("thinking"),
+    thinking: oneOf(field("thinking"), ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const),
     subagentAgents: parseCommaList(field("subagent_agents")),
     autoExit: parseOptionalBoolean(frontmatter["auto-exit"]),
     interactive: parseOptionalBoolean(frontmatter.interactive),
