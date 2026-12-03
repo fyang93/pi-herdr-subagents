@@ -30,6 +30,7 @@
     ]
   },
   "devDependencies": {
+    "@babel/parser": "^8.1.5",
     "@earendil-works/pi-coding-agent": "1.5.0",
     "@earendil-works/pi-tui": "1.5.0",
     "@types/node": "^22.20.5",

@@ -6,25 +6,25 @@ This is a local Pi extension, not an API service. It orchestrates interactive ch
 
 ## Module and dependency map
 
-Arrows point toward dependencies; all paths below are under `pi-extension/subagents/`.
+All source paths below are under `pi-extension/subagents/`. The [executable boundary map](../test/architecture.test.ts) is the authority for allowed source dependencies and dependency order; arrows there point from importer to dependency. Cross-process calls are separate from the import graph: Herdr launches the Codex relay, and the launch planner resolves the Claude hook and Pi child extensions by path.
 
-| Module | Owns | Direct local dependencies |
-| --- | --- | --- |
-| `index.ts` | Pi parent registration, spawn/resume orchestration, live run and lifecycle coordination | `agents`, `child-launch`, `session-store`, `pi-session`, `render`, `herdr`, `native-state`, `agy-observer`, `notice-delivery` |
-| `notice-delivery.ts` | Parent conversation delivery and result receipts, bound to Pi run events | none |
-| `agents.ts` | Discover/parse profiles, resolve model environment, tool selectors and delegation policy | `native-state` |
-| `child-launch.ts` | One translation of saved configuration into child argv/env for each CLI; Pi integration readiness for launches | `herdr`, `native-cli`, `session-store` (type) |
-| `herdr.ts` | Herdr subprocess and pane event socket, tab creation, launch/readiness, ownership observations and exit wait | `native-state`, `session-store`; launches the relay as a subprocess |
-| `pi-session.ts` | Pi transcript format, branch seeding and last answer, session ID and stats | none |
-| `session-store.ts` | Persistent names/loadouts and inbox/question files | `native-state`, `sidecar-file` |
-| `subagent-done.ts` | Pi child settlement, inbox receipts, unanswered questions, nested-child auto-exit | `pi-session`, `session-store`; process-global child count from the active parent entry |
-| `native-cli.ts` | agy/Codex launch flags | `agy-observer`, `native-state` (type) |
-| `native-state.ts` | Native loadout shape, shared session-ID validation, readiness, detach and input receipt sidecars | `sidecar-file` |
-| `agy-observer.ts` | Evidence for the active agy conversation and settled answer (log + transcript + pane state) | `native-state`, `sidecar-file` |
-| `codex-bridge.ts` | Private relay and app-server thread/turn observation | `session-store`, `native-state`, `sidecar-file` |
-| `claude-hook.ts` | Standalone Claude Stop / SessionEnd hook writing the completion receipt | `sidecar-file` |
-| `sidecar-file.ts` | Atomic file publication and permission preservation for existing regular files | none |
-| `render.ts` | Widget, tool-call and custom-message rendering, user-facing usage formatting | `agents`, `pi-session` |
+| Module | Owns |
+| --- | --- |
+| `index.ts` | Pi parent registration, spawn/resume orchestration, live run and lifecycle coordination |
+| `notice-delivery.ts` | Parent conversation delivery and result receipts, bound to Pi run events |
+| `agents.ts` | Discover/parse profiles, resolve model environment, tool selectors and delegation policy |
+| `child-launch.ts` | One translation of saved configuration into child argv/env for each CLI; Pi integration readiness for launches |
+| `herdr.ts` | Herdr subprocess and pane event socket, tab creation, launch/readiness, ownership observations and exit wait |
+| `pi-session.ts` | Pi transcript format, branch seeding and last answer, session ID and stats |
+| `session-store.ts` | Persistent names/loadouts and inbox/question files |
+| `subagent-done.ts` | Pi child settlement, inbox receipts, unanswered questions, nested-child auto-exit |
+| `native-cli.ts` | agy/Codex launch flags |
+| `native-state.ts` | Native loadout shape, shared session-ID validation, readiness, detach and input receipt sidecars |
+| `agy-observer.ts` | Evidence for the active agy conversation and settled answer (log + transcript + pane state) |
+| `codex-bridge.ts` | Private relay and app-server thread/turn observation |
+| `claude-hook.ts` | Standalone Claude Stop / SessionEnd hook writing the completion receipt |
+| `sidecar-file.ts` | Atomic file publication and permission preservation for existing regular files |
+| `render.ts` | Widget, tool-call and custom-message rendering, user-facing usage formatting |
 
 Flow: profile → resolve and persist loadout + parent-scoped name → launch or adopt exact child session → watch pane and completion evidence → deliver result/questions/status to parent. Pi replies use the active branch rather than the transcript tail. agy and Codex each have different evidence for session ownership and completion; similar filenames do not make those protocols interchangeable.
 
@@ -41,7 +41,7 @@ Flow: profile → resolve and persist loadout + parent-scoped name → launch or
 | Native identity/completion | `.native-id`, run-scoped readiness and Codex receipt/detach, agy run log and observation checkpoints. Preserve pane when evidence is missing/ambiguous according to backend policy. |
 | UI and diagnostics | `render.ts` is presentation; Pi widget registration and notifications are lifecycle effects. Diagnostics use tool errors, notices, UI warnings and bounded pane output. |
 
-Configuration: profiles use project-over-global discovery; model expansion checks the process environment before project `.env`. Environment variables exchanged between parent/child and Herdr are protocol fields, not free configuration; direct CLI input follows each backend's trust/approval contract. `ws` supports the Codex relay; Node built-ins, TypeBox, Pi/TUI types, and Node's test runner are otherwise the primary infrastructure. CI runs strict TypeScript and isolated POSIX regression tests. Runtime smoke uses real Pi with a localhost simulated model; session E2E owns a private Herdr instance; Codex E2E is a separate real-provider check.
+Configuration: profiles use project-over-global discovery; model expansion checks the process environment before project `.env`. Environment variables exchanged between parent/child and Herdr are protocol fields, not free configuration; direct CLI input follows each backend's trust/approval contract. `ws` supports the Codex relay; Node built-ins, TypeBox, Pi/TUI types, and Node's test runner are otherwise the primary infrastructure. CI runs strict TypeScript, module boundary checks, isolated POSIX regression tests and runtime smoke. Runtime smoke uses real Pi with a localhost simulated model; session E2E owns a private Herdr instance; Codex E2E is a separate real-provider check.
 
 ## Decisions
 
@@ -49,3 +49,4 @@ Configuration: profiles use project-over-global discovery; model expansion check
 - **ADR-002 — Own parent notice delivery separately from child supervision.** One state machine owns hold/release, append/consume and retained-result IDs. It attaches to the same Pi events and extends the live child count until the result enters the conversation. Do not collapse this into an inbox: receipts have a different owner and event boundary.
 - **ADR-003 — Share the persisted native wire contract, not the observers.** Canonical UUID validation, readiness, detach and input receipts live below Herdr/observer code. The durable ID survives between runs; readiness is valid only for its run token and is published after the ID. Keep agy checkpoint files available to an adopting supervisor; observers do not agree on what proves completion. Atomic replacement is per file, not a transaction across sidecars.
 - **ADR-004 — Separate Pi transcripts from extension-owned persistent records.** External CLI adapters use the session store without importing Pi's JSONL parser. The transcript side offers optional/best-effort identity metadata and usage/last-tool views; unreadable telemetry must not turn a completed run into an error. The store preserves separate semantics for critical records: broken registries fail closed, invalid loadouts refuse resume, malformed mailbox content is disposable, and read failures other than absence stay visible.
+- **ADR-005 — Check the production import graph in the normal test suite.** The Babel TypeScript parser is dev-only (the installed TypeScript 7 compiler does not expose its AST API). The inventory and allowed edges are explicit; add a module beside its dependencies in the order, without importing a peer entry point. The guard includes re-exports, literal dynamic imports and type-only edges. It does not inspect subprocess command argv or arbitrary runtime code loading. CI also runs the independent Pi lifecycle contracts against a simulated provider.
