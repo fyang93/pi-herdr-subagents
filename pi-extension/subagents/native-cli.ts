@@ -1,12 +1,8 @@
 /** Launch native TUIs with their own settings and approvals. */
-import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { prepareAgyRun } from "./agy-observer.ts";
-import { isNativeSessionId, type SubagentLoadout } from "./session.ts";
-
-export type NativeCli = "agy" | "codex";
-type NativeLoadout = NonNullable<SubagentLoadout["native"]>;
+import type { NativeLoadout } from "./native-state.ts";
 
 /** Backend-specific flags only. Never inherit Pi's model or bypass these CLIs' permissions. */
 export function nativeLaunch(native: NativeLoadout, base: string, session?: string) {
@@ -33,11 +29,4 @@ export function nativeLaunch(native: NativeLoadout, base: string, session?: stri
     args.push("--effort", thinking);
   }
   return { kind, args, env };
-}
-
-export function nativeSessionId(base: string): string | undefined {
-  try {
-    const id = readFileSync(`${base}.native-id`, "utf8").trim();
-    return isNativeSessionId(id) ? id : undefined;
-  } catch { return undefined; }
 }

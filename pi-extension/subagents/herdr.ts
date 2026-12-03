@@ -12,9 +12,8 @@ import { tmpdir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { nativeSessionId } from "./native-cli.ts";
-import { codexPromptHash, codexReceipt } from "./codex-bridge.ts";
-import { readSubagentLoadout } from "./session.ts";
+import { codexPromptHash, codexReceipt, nativeRunReady, nativeSessionId } from "./native-state.ts";
+import { readSubagentLoadout } from "./session-store.ts";
 
 const execFileAsync = promisify(execFile);
 // Bound CLI stalls, not agent execution time. Never retry mutating actions.
@@ -146,10 +145,6 @@ async function startCodexBridge(launch: AgentLaunch, pane: string, signal?: Abor
 
 async function prepareCodexPrompt(agent: string, pane: string, launch: AgentLaunch, signal?: AbortSignal) {
   const { PI_SUBAGENT_NATIVE_BASE: base, PI_SUBAGENT_NATIVE_RUN: run } = launch.env;
-  const ready = () => {
-    try { return readFileSync(`${base}.native-ready`, "utf8") === run && nativeSessionId(base); }
-    catch { return undefined; }
-  };
   // The notice can appear before thread/start returns. Dismiss only its
   // explicitly non-trusting action; never answer project or tool approvals.
   let skipped = false;
@@ -161,7 +156,7 @@ async function prepareCodexPrompt(agent: string, pane: string, launch: AgentLaun
       await herdrAsync(["agent", "send-keys", agent, "esc"], { signal });
       skipped = true;
     } else if (!reviewing) {
-      const id = ready();
+      const id = nativeRunReady(base, run) ? nativeSessionId(base) : undefined;
       if (id) {
         await herdrAsync(["pane", "report-agent-session", pane, "--source", "herdr:codex", "--agent", "codex", "--agent-session-id", id], { signal });
         return;

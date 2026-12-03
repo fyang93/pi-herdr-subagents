@@ -189,12 +189,12 @@ Child tools widgets toggle with `Ctrl+Alt+O`; completion messages expand with `C
 
 ```sh
 npm ci --ignore-scripts
-npm test              # type-check, then isolated stub herdr; no inherited subagent environment
+npm test              # type-check, module boundaries and isolated regression tests
 npm run test:runtime  # local Pi 1.5.0, localhost simulated model
 npm run test:e2e      # separate private herdr TUI server; POSIX fixture
 ```
 
-The original suite has POSIX shell/permission assumptions; it is kept as a Linux CI job. Runtime TUI tests require util-linux `script`; RPC and TUI cases verify natural auto-exit.
+Linux CI runs `npm test` and the simulated-model runtime suite. Runtime TUI tests require util-linux `script`; RPC and TUI cases verify natural auto-exit. See the [architecture guide](docs/architecture.md) for module ownership and dependency rules, and the [convergence log](docs/refactor-progress.md) for decisions still open.
 
 ## Acknowledgements
 

@@ -17,3 +17,5 @@ jobs:
           cache: npm
       - run: npm ci --ignore-scripts
       - run: npm test
+      - name: Pi runtime contracts (local simulated model)
+        run: npm run test:runtime

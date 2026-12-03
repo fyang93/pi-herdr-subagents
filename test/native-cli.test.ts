@@ -4,10 +4,14 @@ import assert from "node:assert/strict";
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { nativeLaunch, nativeSessionId, type NativeCli } from "../pi-extension/subagents/native-cli.ts";
+import { nativeLaunch } from "../pi-extension/subagents/native-cli.ts";
 import { observeAgy } from "../pi-extension/subagents/agy-observer.ts";
-import { readSubagentLoadout, writeSubagentLoadout } from "../pi-extension/subagents/session.ts";
-import { codexPromptHash, codexReceipt, observeCodex } from "../pi-extension/subagents/codex-bridge.ts";
+import { readSubagentLoadout, writeSubagentLoadout } from "../pi-extension/subagents/session-store.ts";
+import {
+  clearNativeInputState, codexDetached, codexPromptHash, codexReceipt,
+  nativeRunReady, nativeSessionId, recordCodexDetach, recordCodexReceipt, recordNativeSession, type NativeCli,
+} from "../pi-extension/subagents/native-state.ts";
+import { observeCodex } from "../pi-extension/subagents/codex-bridge.ts";
 
 const id = "ccd0a168-da59-4cc1-89e2-5218333a3d27";
 const other = "b83ec276-f30f-460d-a316-aed38aae0c84";
@@ -32,6 +36,26 @@ function fixture(t: TestContext, kind: NativeCli, autoExit: boolean) {
   });
   return { dir, configDir, base, native, loadout };
 }
+
+it("keeps native identity resumable but scopes readiness, detach and receipts to the matching run", t => {
+  const { base, native } = fixture(t, "codex", true);
+  const { run } = native;
+  assert.equal(nativeRunReady(base, run), false);
+  recordNativeSession(base, run, id);
+  recordCodexDetach(base, run);
+  recordCodexReceipt(base, run, { seq: 1, hash: codexPromptHash(" task \r\n"), accepted: null });
+  assert.equal(nativeSessionId(base), id);
+  assert.equal(nativeRunReady(base, run), true);
+  assert.equal(codexDetached(base, run), true);
+  assert.deepEqual(codexReceipt(base, run), { seq: 1, hash: codexPromptHash("task"), accepted: null });
+  assert.equal(nativeRunReady(base, "next-run"), false);
+  assert.equal(codexDetached(base, "next-run"), false);
+  assert.equal(codexReceipt(base, "next-run"), undefined);
+  clearNativeInputState(base);
+  assert.equal(nativeSessionId(base), id, "cleanup must not erase the resumable ID");
+  assert.equal(codexDetached(base, run), false);
+  assert.equal(codexReceipt(base, run), undefined);
+});
 
 it("launches and resumes agy with a private log and never reads or updates hooks.json", t => {
   const { configDir, base, native } = fixture(t, "agy", true);

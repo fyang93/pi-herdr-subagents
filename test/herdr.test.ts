@@ -7,8 +7,8 @@ import assert from "node:assert/strict";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { codexPromptHash } from "../pi-extension/subagents/codex-bridge.ts";
-import { writeSubagentLoadout } from "../pi-extension/subagents/session.ts";
+import { codexPromptHash } from "../pi-extension/subagents/native-state.ts";
+import { writeSubagentLoadout } from "../pi-extension/subagents/session-store.ts";
 
 // A fake herdr CLI: logs argv (calls separated by RS, args by NUL), answers from files in its dir.
 const dir = mkdtempSync(join(tmpdir(), "herdr-test-"));

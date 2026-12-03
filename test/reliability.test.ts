@@ -12,7 +12,7 @@ import {
   nameRegistryPath, pendingInboxMessages, pendingQuestions, publishQuestion,
   readNameRegistry, readSubagentLoadout, registerName, writeSubagentLoadout,
   type SubagentLoadout,
-} from "../pi-extension/subagents/session.ts";
+} from "../pi-extension/subagents/session-store.ts";
 
 function tempDir(t: TestContext): string {
   const dir = fs.mkdtempSync(join(tmpdir(), "subagent-reliability-"));

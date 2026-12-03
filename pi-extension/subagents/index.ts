@@ -1,11 +1,10 @@
-import type { ExtensionAPI, ExtensionContext, FileEntry } from "@earendil-works/pi-coding-agent";
-import { getAgentDir, parseSessionEntries } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { Type, type Static } from "typebox";
-import { basename, dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { join, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
-import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, realpathSync, rmSync } from "node:fs";
 import {
   buildSubagentToolAllowlist,
   discoverAgentDefinitions,
@@ -18,8 +17,6 @@ import {
 import {
   isHerdrAvailable,
   herdrSetupHint,
-  ensurePiIntegration,
-  piIntegrationPath,
   startAgent,
   promptAgent,
   promptCodexAgent,
@@ -43,7 +40,6 @@ import {
   spawnRenderers,
 } from "./render.ts";
 import {
-  getSessionId,
   readNameRegistry,
   pendingQuestions,
   removeConsumedFile,
@@ -51,37 +47,20 @@ import {
   readSubagentLoadout,
   registerName,
   registryEntry,
-  seedSubagentSessionFile,
-  summarizeSessionStats,
   writeSubagentLoadout,
-  type SessionStats,
   type SubagentLoadout,
-} from "./session.ts";
-import { nativeLaunch, nativeSessionId, type NativeCli } from "./native-cli.ts";
+} from "./session-store.ts";
+import { getSessionId, readSessionStats, seedSubagentSessionFile, type SessionStats } from "./pi-session.ts";
+import { clearNativeInputState, codexDetached, isNativeCli, nativeRunReady, nativeSessionId, type NativeCli } from "./native-state.ts";
+import { checkPiIntegration, EXTENSION_FILE, prepareChildLaunch } from "./child-launch.ts";
 import { observeAgy } from "./agy-observer.ts";
+import { createNoticeDelivery } from "./notice-delivery.ts";
+import { createModuleLifecycle } from "./lifecycle.ts";
 
-/** This file, and its directory `pi-extension/subagents`. https://github.com/nodejs/node/issues/37845 */
-const EXTENSION_FILE = fileURLToPath(import.meta.url);
-const SUBAGENTS_DIR = dirname(EXTENSION_FILE);
 // Decide before any process-global writes: a skipped worktree copy must not replace the
 // active copy's abort controller or child counter merely by being imported.
 const INERT_COPY = anotherCopyLoaded();
 const launchDeps = { startAgent, promptAgent, promptCodexAgent, findSessionAgent, watchSubagent };
-
-// Survive /reload: abort watchers from the previous module load.
-// /reload re-imports this file, giving fresh module-level state, but closures from
-// the old module keep running. See https://github.com/HazAT/pi-interactive-subagents/issues/5
-const POLL_ABORT_KEY = Symbol.for("pi-subagents/poll-abort-controller");
-
-if (!INERT_COPY) {
-  const prevAbort = (globalThis as any)[POLL_ABORT_KEY] as AbortController | undefined;
-  if (prevAbort) prevAbort.abort();
-  (globalThis as any)[POLL_ABORT_KEY] = new AbortController();
-}
-
-function getModuleAbortSignal(): AbortSignal {
-  return ((globalThis as any)[POLL_ABORT_KEY] as AbortController).signal;
-}
 
 const SubagentParams = Type.Object({
   agent: Type.String({
@@ -126,20 +105,20 @@ function getArtifactDir(sessionDir: string, sessionId: string): string {
 
 /** Watch a running subagent in the background and steer its result into the parent. */
 function watchAndDeliver(running: RunningSubagent): void {
-  const pi = latestPi;
-  if (!pi) return;
+  const send = notices.captureSender();
+  if (!send) return;
   const { signal } = running.abortController = new AbortController();
-  const lifecycle = getModuleAbortSignal();
+  const lifecycle = moduleLifecycle.signal;
   // Shutdown must not start a turn on a stale pi.
   const silenced = () => signal.aborted || lifecycle.aborted;
   refreshWidget();
-  unconsumed.add(running.id);
+  notices.expectResult(running.id);
   const watching = running.watching = track(launchDeps.watchSubagent(running, signal));
   // watchSubagent reports its own failures as results; it does not reject.
   void watching
     .then((result) => {
-      if (silenced()) return unconsumed.delete(running.id);
-      sendTracked(pi, running.id, {
+      if (silenced()) return notices.forgetResult(running.id);
+      send(running.id, {
         customType: "subagent_result", content: resolveResultPresentation(result, running.name), display: true,
         details: {
           id: running.id, name: running.name, task: running.task, agent: running.agent, exitCode: result.exitCode,
@@ -152,7 +131,7 @@ function watchAndDeliver(running: RunningSubagent): void {
       });
     })
     // A pi or ctx made stale by a session switch throws; there is no one left to tell.
-    .catch(() => { unconsumed.delete(running.id); })
+    .catch(() => { notices.forgetResult(running.id); })
     .finally(() => { try { refreshWidget(); } catch {} });
 }
 
@@ -249,10 +228,8 @@ interface RunningSubagent {
 const ownSession = (running: Pick<RunningSubagent, "claudeSession" | "native" | "sessionFile">) =>
   running.native ? nativeSessionId(running.sessionFile) : running.claudeSession ?? resolve(running.sessionFile);
 
-function currentNativeMarker(base: string, suffix: string): boolean {
-  try { return readFileSync(`${base}.${suffix}`, "utf8") === readSubagentLoadout(base)?.native?.run; }
-  catch { return false; }
-}
+const nativeRun = (base: string) => readSubagentLoadout(base)?.native?.run;
+const currentCodexDetached = (base: string) => codexDetached(base, nativeRun(base));
 
 /** All currently running subagents, keyed by id. */
 const runningSubagents = new Map<string, RunningSubagent>();
@@ -260,32 +237,10 @@ const runningSubagents = new Map<string, RunningSubagent>();
 // runningSubagents, nothing else may start another pi on the same transcript.
 const startingSessions = new Set<string>();
 
-// When this extension is loaded inside a subagent that itself spawns children
-// (e.g. a worker delegating to scout/researcher), `subagent-done.ts` runs in the
-// same process and needs to know whether this session still has children in
-// flight — so it can suppress auto-exit and keep the session open until they all
-// report back. Expose a live count through a process-global symbol that both
-// modules share. (subagent-done.ts reads it; if absent it assumes zero.)
-const RUNNING_CHILDREN_COUNT_KEY = Symbol.for("pi-subagents/running-children-count");
-// A child counts until this session has taken in its result, not just until its pane closed:
-// the result can arrive as the session settles, and is processed only after that.
-const unconsumed = new Set<string>();
-if (!INERT_COPY) {
-  (globalThis as any)[RUNNING_CHILDREN_COUNT_KEY] = () => new Set([...runningSubagents.keys(), ...unconsumed]).size;
-}
-
-/** Delivery ids of notices handed to Pi during the current run, for it to append when a turn ends. */
-const appended = new Set<string>();
-
-/** Between agent_start and agent_settled. */
-let runActive = false;
-/** From the run's last check for unanswered notices until it settles. */
-let settling = false;
-
-/** Latest ExtensionAPI, used to deliver watcher notifications to the parent. */
-let latestPi: ExtensionAPI | null = null;
-/** Latest UI context, for the running-subagents widget. */
+/** Latest UI context, for the widget and model metadata. */
 let latestCtx: ExtensionContext | null = null;
+const notices = createNoticeDelivery(() => latestCtx);
+const moduleLifecycle = createModuleLifecycle(!INERT_COPY, () => notices.pendingChildren(runningSubagents.keys()));
 
 let requestWidgetRender: (() => void) | undefined;
 
@@ -314,54 +269,6 @@ function refreshWidget(): void {
   }, { placement: "aboveEditor" });
 }
 
-/** The APPEND_SYSTEM.md Pi itself would load in `cwd`, which children trust: the project's, else the global one. */
-function discoveredAppendFile(cwd: string, agentDir: string): string | undefined {
-  const project = join(cwd, ".pi", "APPEND_SYSTEM.md");
-  if (existsSync(project)) return project;
-  const global = join(agentDir, "APPEND_SYSTEM.md");
-  return existsSync(global) ? global : undefined;
-}
-
-/**
- * Apply a loadout snapshot to pi arguments: folder trust, identity, optional tool allowlist and the
- * delegation helper. Extensions are discovered normally.
- *
- * Shared by the initial `launchSubagent` and the `subagent_message` resume path.
- * Native resume rebuilds the system prompt from the current flags, so resume must replay
- * them; replaying the tools too keeps the saved selection authoritative. Model and thinking
- * are the launch's alone: the session keeps them, including a later switch.
- * Env vars and cwd are the caller's responsibility.
- */
-function applyLoadoutToArgs(
-  args: string[],
-  loadout: Partial<SubagentLoadout>,
-  sessionFile: string,
-): void {
-  // Choosing a child's folder is the user's call: trust it, so no trust dialog stalls the start.
-  args.push("--approve");
-  if (loadout.identity && loadout.systemPromptMode) {
-    // Passed as a file: herdr refuses agent arguments with line breaks. One per session, rewritten on resume.
-    const identityFile = `${sessionFile}.identity.md`;
-    writeFileSync(identityFile, loadout.identity, { encoding: "utf8", mode: 0o600 });
-    if (loadout.systemPromptMode === "replace") {
-      args.push("--system-prompt", identityFile);
-    } else {
-      // --append-system-prompt replaces Pi's APPEND_SYSTEM.md discovery, so pass that file along.
-      const discovered = loadout.cwd && loadout.agentDir ? discoveredAppendFile(loadout.cwd, loadout.agentDir) : undefined;
-      if (discovered) args.push("--append-system-prompt", discovered);
-      args.push("--append-system-prompt", identityFile);
-    }
-  }
-
-  if (loadout.toolAllowlist) {
-    args.push("--tools", loadout.toolAllowlist);
-  }
-
-  if (loadout.spawnable?.length) {
-    args.push("-e", EXTENSION_FILE);
-  }
-}
-
 /** Whether two paths name the same file, as Pi compares extension paths: after resolving symlinks. */
 function sameFile(a: string, b: string): boolean {
   const real = (path: string) => { try { return realpathSync(path); } catch { return resolve(path); } };
@@ -376,44 +283,6 @@ function sameFile(a: string, b: string): boolean {
 function anotherCopyLoaded(argv = process.argv, explicit = process.env.PI_SUBAGENT_EXTENSION): boolean {
   if (!explicit || sameFile(explicit, EXTENSION_FILE)) return false;
   return argv.some((arg, i) => (arg === "-e" || arg === "--extension") && i + 1 < argv.length && sameFile(argv[i + 1], explicit));
-}
-
-const shellQuote = (value: string) => `'${value.replace(/'/g, `'\\''`)}'`;
-
-/**
- * Claude Code arguments for a Claude subagent's launch or resume: its session, model and
- * identity, and the hooks that write its `.exit` marker (see claude-hook.ts).
- */
-function claudeArgs(loadout: SubagentLoadout, sessionFile: string, opts: { autoExit: boolean; resume: boolean }): string[] {
-  const { session, model, thinking } = loadout.claude!;
-  const args = [opts.resume ? "--resume" : "--session-id", session, "--dangerously-skip-permissions"];
-  if (model) args.push("--model", model);
-  if (thinking && ["low", "medium", "high", "xhigh", "max"].includes(thinking)) args.push("--effort", thinking);
-  if (loadout.identity && loadout.systemPromptMode) {
-    // Passed as a file: herdr refuses agent arguments with line breaks.
-    const identityFile = `${sessionFile}.identity.md`;
-    writeFileSync(identityFile, loadout.identity, { encoding: "utf8", mode: 0o600 });
-    args.push(loadout.systemPromptMode === "replace" ? "--system-prompt-file" : "--append-system-prompt-file", identityFile);
-  }
-  const hook = (...hookArgs: string[]) => [{ hooks: [{
-    type: "command",
-    command: [process.execPath, join(SUBAGENTS_DIR, "claude-hook.ts"), ...hookArgs, sessionFile].map(shellQuote).join(" "),
-  }] }];
-  const hooks = opts.autoExit
-    ? { Stop: hook("stop", "auto") }
-    : { Stop: hook("stop", "keep"), SessionEnd: hook("end", "keep") };
-  args.push("--settings", JSON.stringify({ hooks }));
-  return args;
-}
-
-/** Load herdr's Pi integration explicitly so session ownership can be recovered. */
-async function integrationArgs(agentDir: string): Promise<string[]> {
-  await integrationReady;
-  if (!piIntegrationPath()) await ensurePiIntegration().catch(() => false);
-  const integration = piIntegrationPath();
-  if (!integration) throw new Error("herdr's pi integration is not installed, and subagents need it to report their sessions. Run `herdr integration install pi`.");
-  const own = join(agentDir, "extensions", basename(integration));
-  return ["-e", existsSync(own) ? own : integration];
 }
 
 function isValidRunName(name: string): boolean {
@@ -465,7 +334,7 @@ async function steerLive(running: RunningSubagent, message: string, signal?: Abo
   let reported = false;
   void running.watching?.then(() => { reported = true; });
   const finishing = () => !runningSubagents.has(running.id) || running.completing ||
-    (running.native === "codex" ? currentNativeMarker(running.sessionFile, "codex-detached") :
+    (running.native === "codex" ? currentCodexDetached(running.sessionFile) :
       [".exit", ".exiting"].some((marker) => existsSync(running.sessionFile + marker)));
   if (finishing()) {
     while (!reported) await delay(100, undefined, { signal });
@@ -553,17 +422,10 @@ async function messageInOrder<T>(sessionKey: string, signal: AbortSignal, send: 
   return pending;
 }
 
-/** How long notices wait for the run of a prompt being prepared before they are sent regardless. */
-const PREPARE_GRACE = 30_000;
-
 /** Clear the previous run's markers and inbox. */
 function clearStaleMarkers(sessionFile: string): void {
-  for (const marker of [".exit", ".exiting", ".paused", ".ask", ".inbox", ".answer", ".codex-input", ".codex-detached"]) rmSync(sessionFile + marker, { recursive: true, force: true });
-}
-
-/** A session file's entries, parsed leniently as Pi does; none when it cannot be read. */
-function readSession(sessionFile: string): FileEntry[] {
-  try { return parseSessionEntries(readFileSync(sessionFile, "utf8")); } catch { return []; }
+  for (const marker of [".exit", ".exiting", ".paused", ".ask", ".inbox", ".answer"]) rmSync(sessionFile + marker, { recursive: true, force: true });
+  clearNativeInputState(sessionFile);
 }
 
 export const __test__ = {
@@ -571,20 +433,18 @@ export const __test__ = {
   discoverAgentDefinitions,
   resolveModelEnv,
   buildSubagentToolAllowlist,
-  applyLoadoutToArgs,
-  subagentEnv,
   uniqueRunningName,
   startingSessions,
   launchDeps,
   steerLive,
   deliverPendingQuestion,
-  notify,
+  notify: notices.notify,
+  resetNotices: notices.reset,
+  startSession: moduleLifecycle.startSession,
   resolveResultPresentation,
   watchSubagent,
   watchAndDeliver,
   runningSubagents,
-  unconsumed,
-  appended,
   formatElapsed,
   formatTokens,
   formatContextUsage,
@@ -605,10 +465,12 @@ async function launchSubagent(
   artifactDir: string,
   opts: { signal?: AbortSignal; toolCallId?: string; thinking?: string } = {},
 ): Promise<RunningSubagent> {
+  // Capture before integration checks can suspend the launch across a session switch.
+  const signal = moduleLifecycle.operationSignal(opts.signal);
   const startTime = Date.now();
   const id = randomUUID().slice(0, 8);
   const claude = def.cli === "claude";
-  const native = def.cli === "agy" || def.cli === "codex" ? def.cli : undefined;
+  const native = isNativeCli(def.cli) ? def.cli : undefined;
   const selectedModel = params.model ?? resolveModelEnv(def.model, ctx.cwd);
   // External CLIs accept their own model names and do not inherit Pi's model.
   const effectiveModel = claude ? selectedModel?.replace(/^anthropic\//, "") :
@@ -682,25 +544,12 @@ async function launchSubagent(
       ...(native ? { native: { kind: native, model: effectiveModel ?? null, thinking: thinking ?? null, run: randomUUID(), autoExit: !!def.autoExit } } : {}),
     };
     writeSubagentLoadout(subagentSessionFile, loadout);
-    let launch: AgentLaunch;
-    if (loadout.native) {
-      launch = { name: params.name, cwd, ...nativeLaunch(loadout.native, subagentSessionFile) };
-    } else if (claude) {
-      launch = { name: params.name, kind: "claude", args: claudeArgs(loadout, subagentSessionFile, { autoExit: !!def.autoExit, resume: false }), env: {}, cwd };
-    } else {
-      const args = ["--session", subagentSessionFile, "-e", join(SUBAGENTS_DIR, "subagent-done.ts")];
-      // Only the first launch picks them: the session keeps them, including a later switch.
-      if (effectiveModel) args.push("--model", effectiveModel);
-      if (thinking) args.push("--thinking", thinking);
-      applyLoadoutToArgs(args, loadout, subagentSessionFile);
-      args.push(...await integrationArgs(agentDir));
-      const env = subagentEnv(loadout, { name: params.name, sessionFile: subagentSessionFile, autoExit: !!def.autoExit });
-      // The child's helper loads them all with the task: one run, none started on a skill alone.
-      if (def.skills) env.PI_SUBAGENT_SKILLS = def.skills;
-      launch = { name: params.name, kind: "pi", args, env, cwd };
-    }
+    const launch = await prepareChildLaunch(params.name, subagentSessionFile, cwd, loadout, {
+      kind: "spawn", autoExit: !!def.autoExit, model: effectiveModel, thinking, skills: def.skills,
+    });
+    signal.throwIfAborted();
     clearStaleMarkers(subagentSessionFile);
-    started = await startTracked(launch, fullTask, opts.signal);
+    started = await startTracked(launch, fullTask, signal);
   } finally {
     startingSessions.delete(sessionKey);
   }
@@ -722,9 +571,6 @@ async function launchSubagent(
   runningSubagents.set(id, running);
   return running;
 }
-
-/** Settles once herdr's Pi integration has been checked or installed. */
-let integrationReady: Promise<unknown> = Promise.resolve();
 
 /** Subagents whose pane could not be closed, so they may still be working unsupervised. */
 const leftOpen: string[] = [];
@@ -755,9 +601,8 @@ function track<T>(work: Promise<T>): Promise<T> {
  * A failed hand-over, shutdown or cancellation
  * closes the pane rather than leave it untracked.
  */
-function startTracked(launch: AgentLaunch, message: string, cancel?: AbortSignal) {
+function startTracked(launch: AgentLaunch, message: string, signal: AbortSignal) {
   return track((async () => {
-    const signal = cancel ? AbortSignal.any([getModuleAbortSignal(), cancel]) : getModuleAbortSignal();
     signal.throwIfAborted();
     const started = await launchDeps.startAgent(launch, signal);
     try {
@@ -779,22 +624,6 @@ function startTracked(launch: AgentLaunch, message: string, cancel?: AbortSignal
   })());
 }
 
-/** Identity, config dir and spawn allowlist a subagent pi process sees (launch and resume). */
-function subagentEnv(loadout: SubagentLoadout, opts: { name: string; sessionFile: string; autoExit: boolean }): Record<string, string> {
-  const env: Record<string, string> = {
-    PI_SUBAGENT_ALLOWED: loadout.spawnable?.join(",") ?? "",
-    // The copy of this extension a spawning child loads with `-e`, see applyLoadoutToArgs.
-    PI_SUBAGENT_EXTENSION: loadout.spawnable?.length ? EXTENSION_FILE : "",
-    PI_SUBAGENT_NAME: opts.name,
-    PI_SUBAGENT_SESSION: opts.sessionFile,
-  };
-  const agentDir = loadout.agentDir ?? process.env.PI_CODING_AGENT_DIR;
-  if (agentDir) env.PI_CODING_AGENT_DIR = agentDir;
-  if (loadout.agent) env.PI_SUBAGENT_AGENT = loadout.agent;
-  if (opts.autoExit) env.PI_SUBAGENT_AUTO_EXIT = "1";
-  return env;
-}
-
 /**
  * Notify the orchestrator of the questions a still-running subagent asked, without
  * ending it. Each subagent has its own `.ask/` and watcher, so parallel questions from
@@ -811,56 +640,13 @@ function deliverPendingQuestion(running: RunningSubagent): void {
   const sessionId = getSessionId(running.sessionFile);
   const elapsed = Math.floor((Date.now() - running.startTime) / 1000);
   const replyHint = `\n\nReply with subagent_message({ name: ${JSON.stringify(name)}, message: "…" }) — the same name works whether it is still running or has since exited. It stays open until you reply.`;
-  const delivered = !question || (latestPi !== null && sendTracked(latestPi, `${running.id}:question:${randomUUID()}`, {
+  const delivered = !question || notices.notify({
     customType: "subagent_question",
     content: `Sub-agent "${name}" asks (${formatElapsed(elapsed)}):\n\n${question}${replyHint}`,
     display: true,
     details: { name, agent: running.agent, question, ...(sessionId ? { sessionId } : {}) },
-  }));
+  }, `${running.id}:question:${randomUUID()}`);
   if (delivered) for (const file of files) removeConsumedFile(file, cleanup); // malformed ones too
-}
-
-/** Send a notice into the parent, tagged so its arrival is recognised; false when that pi is stale. */
-function sendTracked(pi: ExtensionAPI, deliveryId: string, message: Parameters<ExtensionAPI["sendMessage"]>[0]): boolean {
-  const tracked = { ...message, details: { ...(message.details as object), deliveryId } };
-  // While a submitted prompt is prepared Pi still reports idle, and a run started now would
-  // make it reject that prompt: hold the notice for the run the prompt starts. Once the run
-  // has passed its last check for unanswered notices, hold it for the run's end.
-  if (preparing || settling) return held.push([deliveryId, tracked]), true;
-  return transmit(pi, deliveryId, tracked);
-}
-
-function transmit(pi: ExtensionAPI, deliveryId: string, tracked: Parameters<ExtensionAPI["sendMessage"]>[0]): boolean {
-  // During a run Pi appends the notice when the turn ends, together with every other one that
-  // arrived meanwhile, so the next model call takes them in at once; user input keeps its own
-  // queue. Otherwise the notice starts a run. A stale ctx throws: treat the parent as idle.
-  let batched = false;
-  try { batched = runActive && !!latestCtx && !latestCtx.isIdle(); } catch {}
-  try {
-    pi.sendMessage(tracked, { triggerTurn: !batched });
-  } catch {
-    return false;
-  }
-  if (batched) appended.add(deliveryId);
-  return true;
-}
-
-/** A notice this extension sent: results, questions and status notices carry a delivery id. */
-const isNotice = (message: any): boolean => message?.role === "custom" && typeof message.details?.deliveryId === "string";
-
-/** Set while a prompt submitted to an idle parent is prepared, until its run starts or a grace period ends. */
-let preparing: ReturnType<typeof setTimeout> | undefined;
-const held: Array<[string, Parameters<ExtensionAPI["sendMessage"]>[0]]> = [];
-
-function releaseHeld(): void {
-  clearTimeout(preparing);
-  preparing = undefined;
-  for (const [id, message] of held.splice(0)) if (latestPi) transmit(latestPi, id, message);
-}
-
-/** Steer a status notice into the parent, kept like a result until it is in; false when its pi is gone or stale. */
-function notify(message: Parameters<ExtensionAPI["sendMessage"]>[0]): boolean {
-  return latestPi !== null && sendTracked(latestPi, randomUUID(), message);
 }
 
 /**
@@ -872,7 +658,7 @@ function reportPaused(running: RunningSubagent): void {
   const cleanup = running.noticeCleanup ??= new Set<string>();
   if (cleanup.has(file)) return void removeConsumedFile(file, cleanup);
   if (!existsSync(file)) return;
-  if (notify({
+  if (notices.notify({
     customType: "subagent_status",
     content: `Sub-agent "${running.name}" had its turn interrupted in herdr pane ${running.surface} and is waiting for input. ` +
       `subagent_message({ name: ${JSON.stringify(running.name)}, message: "…" }) continues it.`,
@@ -890,7 +676,7 @@ function reportBlocked(running: RunningSubagent, status: string | null): void {
   if (!status || status === running.status) return;
   running.status = status;
   if (status !== "blocked" || running.interactive) return;
-  notify({
+  notices.notify({
     customType: "subagent_status",
     content: `Sub-agent "${running.name}" is blocked at a confirmation or question dialog in terminal ${running.surface}. Tell the user, or inspect that terminal in herdr.`,
     display: true,
@@ -905,7 +691,7 @@ async function watchSubagent(
   deps: { wait?: typeof waitForExit; status?: typeof agentStatus; close?: (surface: string) => void | Promise<void> } = {},
 ): Promise<SubagentResult> {
   const { startTime, sessionFile } = running;
-  const supervision = AbortSignal.any([signal, getModuleAbortSignal()]);
+  const supervision = moduleLifecycle.operationSignal(signal);
   const nativeLoadout = running.native === "agy" ? readSubagentLoadout(sessionFile)?.native : undefined;
   const agy = nativeLoadout && observeAgy(sessionFile, nativeLoadout.run, nativeLoadout.autoExit);
   let preservePane = false;
@@ -919,7 +705,7 @@ async function watchSubagent(
       ...(running.claudeSession ? { exitGrace: 0 } : {}),
       ...(running.native ? {
         exitGrace: 1000, useAnswerOnExit: true, identityTimeout: 60_000,
-        isReady: () => currentNativeMarker(sessionFile, "native-ready"),
+        isReady: () => nativeRunReady(sessionFile, nativeRun(sessionFile)),
       } : {}),
       ...(agy ? {
         observe: (pane) => agy.tick(pane, (surface, id) => reportAgySession(surface, id, supervision)),
@@ -928,7 +714,7 @@ async function watchSubagent(
       } : running.native === "agy" ? { holdExit: () => !!running.agyDelivering } : {}),
       ...(running.native === "codex" ? {
         holdExit: () => !!running.codexDelivering || !!running.codexPending?.(),
-        isReplaced: () => currentNativeMarker(sessionFile, "codex-detached"),
+        isReplaced: () => currentCodexDetached(sessionFile),
       } : {}),
       onTick(status, pane) {
         if (pane) running.surface = pane;  // the pane may have moved
@@ -941,7 +727,7 @@ async function watchSubagent(
     });
 
     running.completing = true;
-    preservePane = result.preservePane === true || (running.native === "codex" && currentNativeMarker(sessionFile, "codex-detached"));
+    preservePane = result.preservePane === true || (running.native === "codex" && currentCodexDetached(sessionFile));
     const elapsed = Math.floor((Date.now() - startTime) / 1000);
 
     if (result.reason === "interrupted") {
@@ -957,7 +743,7 @@ async function watchSubagent(
         ? `Subagent error: ${result.errorMessage}`
         : result.exitCode !== 0 ? `Sub-agent exited with code ${result.exitCode}` : "Sub-agent exited without output");
 
-    const stats = existsSync(sessionFile) ? summarizeSessionStats(readSession(sessionFile)) : null;
+    const stats = readSessionStats(sessionFile);
     // A stale context (session replaced meanwhile) throws; the gauge then shows tokens only.
     try { if (stats?.provider && stats.model) stats.contextWindow = latestCtx?.modelRegistry.find(stats.provider, stats.model)?.contextWindow; } catch {}
     const subagentSessionId = running.native ? nativeSessionId(sessionFile) : running.claudeSession ?? getSessionId(sessionFile);
@@ -986,7 +772,7 @@ async function watchSubagent(
   } catch (err: any) {
     running.completing = true;
     if (!preservePane && (!agy || (supervision.aborted && !agy.isReplaced())) &&
-        !(running.native === "codex" && currentNativeMarker(sessionFile, "codex-detached"))) {
+        !(running.native === "codex" && currentCodexDetached(sessionFile))) {
       // Cancelled before the watcher saw a move or another session in the pane: look again, to close
       // the pane where the agent is now, and never one now hosting another session.
       const found = await (deps.status ?? agentStatus)(running.herdrName);
@@ -1008,83 +794,25 @@ export default function subagentsExtension(pi: ExtensionAPI) {
   // this package, say a git worktree with its own project settings, which Pi loads too: Pi
   // dedupes extensions by path only. That copy stays inert, so their tools do not conflict.
   if (INERT_COPY) return;
-  latestPi = pi;
   pi.on("session_start", (event, ctx) => {
     latestCtx = ctx;
     if (isHerdrAvailable()) {
-      integrationReady = ensurePiIntegration().then(
+      checkPiIntegration(
         (installed) => installed && ctx.ui.notify("Installed herdr's pi integration; restart this pi session so its session identity is reported.", "info"),
         () => ctx.ui.notify("Could not check/install herdr's pi integration; run `herdr integration install pi` and restart pi sessions.", "warning"),
-      ).catch(() => {});
+      );
     }
-    // pi runs multiple sessions in one process. A prior session's shutdown
-    // aborts the shared module poll-abort controller; install a fresh one so
-    // subagents spawned in this session aren't watched against a dead signal.
-    // See https://github.com/HazAT/pi-interactive-subagents/issues/5
-    const prevAbort = (globalThis as any)[POLL_ABORT_KEY] as AbortController | undefined;
-    if (!prevAbort || prevAbort.signal.aborted) {
-      (globalThis as any)[POLL_ABORT_KEY] = new AbortController();
-    }
+    moduleLifecycle.startSession();
   });
 
-  // A prompt submitted while idle is prepared before its run starts (extensions' hooks may take a
-  // while); notices wait for that run. If none starts — the input was handled — they go anyway.
-  pi.on("input", (event, ctx) => {
-    if (ctx.isIdle()) {
-      clearTimeout(preparing);
-      preparing = setTimeout(releaseHeld, PREPARE_GRACE);
-      preparing.unref();
-      return;
-    }
-    // Submitted while idle (no streaming behavior), yet a run started while earlier input
-    // handlers prepared it — say a notice's: Pi would reject the prompt. Steer it into that run.
-    if (event.streamingBehavior) return;
-    const content = event.images?.length ? [{ type: "text" as const, text: event.text }, ...event.images] : event.text;
-    pi.sendUserMessage(content, { deliverAs: "steer" });
-    return { action: "handled" as const };
-  });
-  pi.on("agent_start", () => {
-    runActive = true;
-    releaseHeld();
-  });
-  // A notice is taken in when its message starts a run or enters one.
-  pi.on("message_start", (event) => {
-    if (isNotice(event.message)) unconsumed.delete((event.message as any).details.deliveryId);
-  });
-  // Pi appends notices sent during a run as its turns end, and tells extensions of no
-  // message_start for them. Before the run settles, have the model answer any it has not.
-  pi.on("agent_before_settle", (event) => {
-    for (const deliveryId of appended) unconsumed.delete(deliveryId);
-    appended.clear();
-    if (event.context.pendingMessages.some(isNotice) || isNotice(event.context.contextMessages.at(-1))) return { continue: true };
-    settling = true;
-  });
-  // The run continues after all, say for queued user input: notices go into it again.
-  pi.on("turn_start", () => {
-    settling = false;
-    releaseHeld();
-  });
-  // Notices appended to a run the user stopped stay without starting the turn they stopped;
-  // those held since the last check start a run of their own.
-  pi.on("agent_settled", () => {
-    for (const deliveryId of appended) unconsumed.delete(deliveryId);
-    appended.clear();
-    runActive = settling = false;
-    releaseHeld();
-  });
+  notices.attach(pi);
 
   // Clean up on session shutdown
   pi.on("session_shutdown", async (event, ctx) => {
-    const moduleAbort = (globalThis as any)[POLL_ABORT_KEY] as AbortController | undefined;
     for (const agent of runningSubagents.values()) agent.abortController?.abort();
-    if (moduleAbort) moduleAbort.abort();
+    moduleLifecycle.endSession();
     runningSubagents.clear();
-    unconsumed.clear(); // none will be delivered here
-    appended.clear();
-    runActive = settling = false;
-    clearTimeout(preparing);
-    preparing = undefined;
-    held.length = 0;
+    notices.reset();
     // Let aborted launches and watchers close their panes before pi exits or switches sessions.
     await Promise.allSettled([...inFlight]);
     if (leftOpen.length === 0) return;
@@ -1281,7 +1009,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
           return fail(`Subagent "${name}" is still starting; message it once it has started.`);
         }
         // Capture this lifecycle before queueing: a session switch must not send into the next session.
-        const deliverySignal = signal ? AbortSignal.any([signal, getModuleAbortSignal()]) : getModuleAbortSignal();
+        const deliverySignal = moduleLifecycle.operationSignal(signal);
         return messageInOrder(sessionKey, deliverySignal, async () => {
           // Look up again after the preceding delivery: it may have resumed the child.
           const runningSession = [...runningSubagents.values()].find((r) => resolve(r.sessionFile) === sessionKey);
@@ -1329,18 +1057,8 @@ export default function subagentsExtension(pi: ExtensionAPI) {
             if (steeredLive) return steeredLive;
             const cwd = loadout.cwd ?? ctx.cwd;
             const resumedLoadout = { ...loadout, interactive: false };
-            let launch: AgentLaunch;
-            if (loadout.native) {
-              resumedLoadout.native = { ...loadout.native, run: randomUUID(), autoExit: true };
-              launch = { name, cwd, ...nativeLaunch(resumedLoadout.native, sessionPath, nativeSession) };
-            } else if (claudeSession) {
-              launch = { name, kind: "claude", args: claudeArgs(loadout, sessionPath, { autoExit: true, resume: true }), env: {}, cwd };
-            } else {
-              const args = ["--session", sessionPath, "-e", join(SUBAGENTS_DIR, "subagent-done.ts")];
-              applyLoadoutToArgs(args, loadout, sessionPath);
-              args.push(...await integrationArgs(loadout.agentDir ?? getAgentDir()));
-              launch = { name, kind: "pi", args, env: subagentEnv(loadout, { name, sessionFile: sessionPath, autoExit: true }), cwd };
-            }
+            if (loadout.native) resumedLoadout.native = { ...loadout.native, run: randomUUID(), autoExit: true };
+            const launch = await prepareChildLaunch(name, sessionPath, cwd, resumedLoadout, { kind: "resume", nativeSession });
             deliverySignal.throwIfAborted();
             // This run is autonomous: a parent that restarts and takes it back must see that.
             writeSubagentLoadout(sessionPath, resumedLoadout);

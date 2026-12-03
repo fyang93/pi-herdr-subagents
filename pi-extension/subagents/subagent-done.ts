@@ -17,26 +17,9 @@ import { Box, Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
-import { findLastAssistantMessage, pendingInboxMessages, publishQuestion, removeConsumedFile } from "./session.ts";
-
-/**
- * Number of child subagents this session itself still has in flight.
- *
- * When this extension is loaded inside a subagent that can spawn its own
- * children (e.g. a worker delegating to scout/researcher), `index.ts` runs in
- * the same process and publishes a live count through a shared process-global
- * symbol. A subagent that spawns children and then writes a "waiting for
- * results" message would otherwise auto-exit the instant that turn ends —
- * killing the session before its children report back. Reading this count lets
- * `agent_settled` keep the session open until every child has finished and its
- * result has been delivered.
- *
- * Returns 0 when the spawning tools aren't loaded (scout/researcher, or a
- * standalone session), so those agents auto-exit exactly as before.
- */
-export function runningChildrenCount(): number {
-  return (globalThis as any)[Symbol.for("pi-subagents/running-children-count")]?.() ?? 0;
-}
+import { findLastAssistantMessage } from "./pi-session.ts";
+import { pendingInboxMessages, publishQuestion, readInboxMessage, removeConsumedFile } from "./session-store.ts";
+import { runningChildrenCount } from "./lifecycle.ts";
 
 type AgentMessage = AgentEndEvent["messages"][number];
 
@@ -181,16 +164,14 @@ export default function (pi: ExtensionAPI) {
       if (state.exitAfterInbox) exitIfDone(ctx);
       return;
     }
-    let message: unknown;
-    try { message = JSON.parse(readFileSync(file, "utf8"))?.message; }
+    let message: string | null | undefined;
+    try { message = readInboxMessage(file); }
     catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
-      if (!(error instanceof SyntaxError)) {
-        console.warn(`Could not read subagent inbox file ${file}: ${error}`);
-        return;
-      }
+      console.warn(`Could not read subagent inbox file ${file}: ${error}`);
+      return;
     }
-    if (typeof message !== "string") {
+    if (message === undefined) return; // removed after listing
+    if (message === null) {
       removeConsumedFile(file, cleanup);
       processInbox(ctx);
       return;

@@ -1,3 +1,4 @@
+import { applyLoadoutToArgs } from "../pi-extension/subagents/child-launch.ts";
 import "./isolate.ts";
 import { describe, it, before, after } from "node:test";
 import assert from "node:assert/strict";
@@ -13,8 +14,8 @@ import { initTheme, parseSessionEntries } from "@earendil-works/pi-coding-agent"
 import { setTimeout as delay } from "node:timers/promises";
 import * as subagentsModule from "../pi-extension/subagents/index.ts";
 
+import { getSessionId, findLastAssistantMessage, seedSubagentSessionFile, summarizeSessionStats, currentTool } from "../pi-extension/subagents/pi-session.ts";
 import {
-  getSessionId,
   readNameRegistry,
   readSubagentLoadout,
   registerName,
@@ -27,17 +28,13 @@ import {
   pendingInboxMessages,
   publishInboxMessage,
   publishQuestion,
-  findLastAssistantMessage,
-  seedSubagentSessionFile,
-  summarizeSessionStats,
-  currentTool,
-} from "../pi-extension/subagents/session.ts";
+} from "../pi-extension/subagents/session-store.ts";
 
 import {
   findLatestAssistantError as findError,
-  runningChildrenCount,
   RUN_START_TIMEOUT,
 } from "../pi-extension/subagents/subagent-done.ts";
+import { runningChildrenCount } from "../pi-extension/subagents/lifecycle.ts";
 import subagentDoneExtension from "../pi-extension/subagents/subagent-done.ts";
 
 // --- Helpers ---
@@ -207,7 +204,7 @@ const TOOL_RESULT = {
 
 // --- Tests ---
 
-describe("session.ts", () => {
+describe("Pi transcripts and session sidecars", () => {
   let dir: string;
 
   before(() => {
@@ -805,7 +802,7 @@ describe("subagent discovery", () => {
       const parts: string[] = [];
       const sessionFile = join(d, "worker.jsonl");
       const identity = "You are a worker.\n\n## Rules\n- Stay on task.";
-      testApi.applyLoadoutToArgs(parts, {
+      applyLoadoutToArgs(parts, {
         agent: "worker",
         toolAllowlist: "read,write",
         systemPromptMode: "append",
@@ -835,7 +832,7 @@ describe("subagent discovery", () => {
       mkdirSync(agentDir);
       const appended = () => {
         const parts: string[] = [];
-        testApi.applyLoadoutToArgs(parts, { agent: null, toolAllowlist: null, systemPromptMode: "append",
+        applyLoadoutToArgs(parts, { agent: null, toolAllowlist: null, systemPromptMode: "append",
           identity: "ID", spawnable: null, cwd: role, agentDir }, join(d, "s.jsonl"));
         return parts.flatMap((part, i) => (parts[i - 1] === "--append-system-prompt" ? [part] : []));
       };
@@ -851,7 +848,7 @@ describe("subagent discovery", () => {
 
   it("applyLoadoutToArgs omits restriction flags when the loadout was unrestricted", () => {
     const parts: string[] = [];
-    testApi.applyLoadoutToArgs(parts, {
+    applyLoadoutToArgs(parts, {
       agent: null, toolAllowlist: null, systemPromptMode: null,
       identity: null, spawnable: null, cwd: null, agentDir: null,
     }, "/nonexistent/s.jsonl");
@@ -2534,9 +2531,6 @@ describe("tool registration", () => {
 
       // Shutdown during a start closes the late pane instead of tracking it.
       testApi.runningSubagents.clear();
-      const moduleKey = Symbol.for("pi-subagents/poll-abort-controller");
-      const originalController = (globalThis as any)[moduleKey];
-      (globalThis as any)[moduleKey] = new AbortController();
       try {
         deps.startAgent = () => new Promise((resolve) => { release = resolve; });
         const pending = execute();
@@ -2547,7 +2541,7 @@ describe("tool registration", () => {
         assert.equal(testApi.runningSubagents.size, 0);
         assert.equal(testApi.startingSessions.size, 0);
       } finally {
-        (globalThis as any)[moduleKey] = originalController;
+        testApi.startSession();
       }
     } finally {
       deps.startAgent = oldStart;
@@ -2602,7 +2596,7 @@ describe("adopted profile and lifecycle designs", () => {
         assert.equal(launches[0].env.PI_SUBAGENT_SKILLS, "first", "configured skills remain enabled");
         const loadout = readSubagentLoadout(result.details.sessionFile)!;
         const resumed: string[] = [];
-        testApi.applyLoadoutToArgs(resumed, loadout, result.details.sessionFile);
+        applyLoadoutToArgs(resumed, loadout, result.details.sessionFile);
         assert.ok(!resumed.some(flag => flag.startsWith("--no-")));
         assert.ok(!resumed.includes("--model") && !resumed.includes("--thinking"));
         assert.equal(testApi.uniqueRunningName("a".repeat(64), new Set(["a".repeat(64)])), "a".repeat(62) + "-2");
@@ -2619,7 +2613,7 @@ describe("adopted profile and lifecycle designs", () => {
           assert.equal(readEntries(seeded.details.sessionFile)[0].parentSession, parent);
         }
       });
-    } finally { Object.assign(deps, saved); process.env = env; testApi.runningSubagents.clear(); testApi.unconsumed.clear(); }
+    } finally { Object.assign(deps, saved); process.env = env; testApi.runningSubagents.clear(); testApi.resetNotices(); }
   });
 
   it("creates private files and directories without chmodding existing ones", () => {
@@ -2632,7 +2626,7 @@ describe("adopted profile and lifecycle designs", () => {
       registerName(artifact, "child", { sessionFile: session });
       publishQuestion(session, "private question");
       const inbox = publishInboxMessage(session, "private message");
-      testApi.applyLoadoutToArgs([], { identity: "private identity", systemPromptMode: "append" }, session);
+      applyLoadoutToArgs([], { identity: "private identity", systemPromptMode: "append" }, session);
       for (const file of [session, loadoutSidecarPath(session), nameRegistryPath(artifact), inbox, pendingQuestions(session).files[0], session + ".identity.md"]) {
         assert.equal(statSync(file).mode & 0o777, 0o600, file);
       }
@@ -2924,7 +2918,7 @@ describe("result and question renderers", () => {
         assert.ok(plain(renderer(message, { expanded: true }, theme).render(512)).includes(argument));
       }
     } finally {
-      testApi.appended.clear();
+      testApi.resetNotices();
       rmSync(dir, { recursive: true, force: true });
     }
   });
@@ -3158,19 +3152,18 @@ describe("watchSubagent", () => {
     assert.equal((await testApi.watchSubagent(running, userAbort.signal, { wait, close })).summary, "Subagent cancelled.");
     assert.deepEqual(closed, ["w1:p9"]);
 
-    const moduleKey = Symbol.for("pi-subagents/poll-abort-controller");
-    const original = (globalThis as any)[moduleKey];
-    const moduleAbort = new AbortController();
-    (globalThis as any)[moduleKey] = moduleAbort;
-    moduleAbort.abort();
-    const shutdownAbort = new AbortController(); // session shutdown aborts each watcher's own controller too
-    shutdownAbort.abort();
+    const { api } = createMockExtensionApi();
+    let shutdown!: () => Promise<void>;
+    api.on = (event: string, handler: () => Promise<void>) => { if (event === "session_shutdown") shutdown = handler; };
+    subagentsModule.default(api);
     try {
-      assert.equal((await testApi.watchSubagent(running, shutdownAbort.signal, { wait, close })).summary, "Subagent cancelled.");
+      const watched = testApi.watchSubagent(running, new AbortController().signal, { wait, close });
+      await shutdown();
+      assert.match((await watched).summary, /aborted/);
+      assert.deepEqual(closed, ["w1:p9", "w1:p9"]);
     } finally {
-      (globalThis as any)[moduleKey] = original;
+      testApi.startSession();
     }
-    assert.deepEqual(closed, ["w1:p9", "w1:p9"]);
   });
 
   it("on cancellation, closes the pane the agent moved to, and never one now hosting another session", async () => {
@@ -3266,9 +3259,6 @@ describe("session shutdown", () => {
   it("reports nothing, and rejects nothing, when a session switch cancels a watched subagent", async () => {
     const testApi = (subagentsModule as any).__test__;
     const originalWatch = testApi.launchDeps.watchSubagent;
-    const moduleKey = Symbol.for("pi-subagents/poll-abort-controller");
-    const originalModule = (globalThis as any)[moduleKey];
-    (globalThis as any)[moduleKey] = new AbortController();
     const { api } = createMockExtensionApi();
     let stale = false, sends = 0;
     // Pi invalidates the old pi right after session_shutdown: every later call throws.
@@ -3301,7 +3291,7 @@ describe("session shutdown", () => {
       process.off("unhandledRejection", onRejection);
       testApi.launchDeps.watchSubagent = originalWatch;
       testApi.runningSubagents.clear();
-      (globalThis as any)[moduleKey] = originalModule;
+      testApi.startSession();
     }
   });
 
@@ -3418,9 +3408,6 @@ describe("session shutdown", () => {
   it("delivers nothing into a session that is shutting down, even from a watcher that already finished", async () => {
     const testApi = (subagentsModule as any).__test__;
     const originalWatch = testApi.launchDeps.watchSubagent;
-    const moduleKey = Symbol.for("pi-subagents/poll-abort-controller");
-    const originalModule = (globalThis as any)[moduleKey];
-    (globalThis as any)[moduleKey] = new AbortController();
     const { api } = createMockExtensionApi();
     const sent: any[] = [];
     api.sendMessage = (message: any) => { sent.push(message); };
@@ -3447,7 +3434,7 @@ describe("session shutdown", () => {
     } finally {
       testApi.launchDeps.watchSubagent = originalWatch;
       testApi.runningSubagents.clear();
-      (globalThis as any)[moduleKey] = originalModule;
+      testApi.startSession();
     }
   });
 
@@ -3460,7 +3447,7 @@ describe("session shutdown", () => {
     api.sendMessage = (message: any) => { sent.push(message); };
     let messageStart!: (event: any) => void;
     api.on = (event: string, handler: any) => { if (event === "message_start") messageStart = handler; };
-    testApi.unconsumed.clear();
+    testApi.resetNotices();
     testApi.launchDeps.watchSubagent = async (child: any) => {
       testApi.runningSubagents.delete(child.id); // its pane closed
       return { summary: "Done.", exitCode: 0, elapsed: 1 };
@@ -3479,7 +3466,7 @@ describe("session shutdown", () => {
     } finally {
       testApi.launchDeps.watchSubagent = originalWatch;
       testApi.runningSubagents.clear();
-      testApi.unconsumed.clear();
+      testApi.resetNotices();
     }
   });
 
@@ -3494,7 +3481,7 @@ describe("session shutdown", () => {
     api.sendMessage = (message: any, options: any) => { sent.push({ message, options }); };
     const handlers = new Map<string, (event: any, ctx?: any) => any>();
     api.on = (event: string, handler: any) => { handlers.set(event, handler); };
-    testApi.unconsumed.clear();
+    testApi.resetNotices();
     // The first child asks, then finishes, while the parent is working.
     testApi.launchDeps.watchSubagent = async (child: any) => {
       if (child.id === "busy-parent") {
@@ -3546,8 +3533,7 @@ describe("session shutdown", () => {
     } finally {
       testApi.launchDeps.watchSubagent = originalWatch;
       testApi.runningSubagents.clear();
-      testApi.unconsumed.clear();
-      testApi.appended.clear();
+      testApi.resetNotices();
       rmSync(root, { recursive: true, force: true });
     }
   });
@@ -3577,7 +3563,7 @@ describe("session shutdown", () => {
       t.mock.timers.tick(30_000);
       assert.equal(sent.length, 2);
     } finally {
-      testApi.appended.clear();
+      testApi.resetNotices();
     }
   });
 
@@ -3607,7 +3593,7 @@ describe("session shutdown", () => {
       assert.ok(sent.every(({ options }) => options.triggerTurn === true), "each wakes the idle parent");
     } finally {
       testApi.runningSubagents.clear();
-      testApi.appended.clear();
+      testApi.resetNotices();
       rmSync(root, { recursive: true, force: true });
     }
   });
@@ -3638,6 +3624,7 @@ describe("session shutdown", () => {
       await shutdown({ reason: "quit" }, { ui: { notify: (text: string) => warnings.push(text) } });
     } finally {
       console.warn = warn;
+      testApi.startSession();
     }
     assert.equal(warnings.length, 1);
     assert.match(warnings[0], /stuck \(herdr pane w1:stuck\)/);
@@ -3646,20 +3633,18 @@ describe("session shutdown", () => {
 
   it("closes the watched pane and leaves no tracked child after the actual shutdown handler", async () => {
     const testApi = (subagentsModule as any).__test__;
-    const moduleKey = Symbol.for("pi-subagents/poll-abort-controller");
-    const original = (globalThis as any)[moduleKey];
-    (globalThis as any)[moduleKey] = new AbortController();
     const { api } = createMockExtensionApi();
     let shutdown!: (...args: any[]) => void;
     api.on = (event: string, handler: any) => { if (event === "session_shutdown") shutdown = handler; };
     (subagentsModule as any).default(api);
-    testApi.unconsumed.clear(); // results other tests delivered without Pi taking them in
+    testApi.resetNotices(); // results other tests delivered without Pi taking them in
     const running = { id: "shutdown-test", name: "shutdown-test", task: "task", surface: "terminal_123", startTime: Date.now(), sessionFile: "/missing-session", abortController: new AbortController() };
     const closed: string[] = [];
     try {
       testApi.runningSubagents.set(running.id, running);
       const watching = testApi.watchSubagent(running, running.abortController.signal, {
         wait: (_surface: string, signal: AbortSignal) => new Promise((_resolve, reject) => {
+          signal.throwIfAborted();
           signal.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
         }),
         close: (surface: string) => closed.push(surface),
@@ -3672,7 +3657,7 @@ describe("session shutdown", () => {
       assert.equal(childCount(), 0);
     } finally {
       testApi.runningSubagents.clear();
-      (globalThis as any)[moduleKey] = original;
+      testApi.startSession();
     }
   });
 });

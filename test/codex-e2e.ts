@@ -8,8 +8,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { agentStatus, closePane, findSessionAgent, isHerdrAvailable, promptCodexAgent, readScreen, startAgent, waitForExit } from "../pi-extension/subagents/herdr.ts";
-import { nativeLaunch, nativeSessionId } from "../pi-extension/subagents/native-cli.ts";
-import { writeSubagentLoadout } from "../pi-extension/subagents/session.ts";
+import { nativeSessionId } from "../pi-extension/subagents/native-state.ts";
+import { nativeLaunch } from "../pi-extension/subagents/native-cli.ts";
+import { writeSubagentLoadout } from "../pi-extension/subagents/session-store.ts";
 
 assert.ok(isHerdrAvailable(), "Run this test inside a Herdr pane.");
 const dir = mkdtempSync(join(tmpdir(), "codex-e2e-"));
