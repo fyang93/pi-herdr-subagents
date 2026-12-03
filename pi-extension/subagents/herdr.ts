@@ -259,23 +259,34 @@ export async function reportAgySession(pane: string, id: string, signal?: AbortS
   await herdrAsync(["pane", "report-agent-session", pane, "--source", "herdr:antigravity_cli", "--agent", "agy", "--agent-session-id", id], { signal });
 }
 
-/** Terminal delivery alone is not confirmation: wait for this exact input's RPC receipt. */
-export async function promptCodexAgent(agent: string, base: string, text: string, signal?: AbortSignal): Promise<void> {
+/** Wait for a definitive receipt. A still-unconfirmed submission inhibits auto-close. */
+export async function promptCodexAgent(agent: string, base: string, text: string, signal?: AbortSignal): Promise<void | (() => boolean)> {
+  signal?.throwIfAborted();
   const native = readSubagentLoadout(base)?.native;
   if (native?.kind !== "codex") throw new Error("Missing Codex run state.");
   const hash = codexPromptHash(text);
   const before = codexReceipt(base, native.run)?.seq ?? 0;
-  await promptAgent(agent, text, signal);
+  const acknowledged = () => {
+    const receipt = codexReceipt(base, native.run);
+    return receipt && receipt.seq > before && receipt.hash === hash ? receipt.accepted ?? undefined : undefined;
+  };
+  let settled = false;
+  const pending = () => !(settled ||= acknowledged() !== undefined);
+  try { await promptAgent(agent, text, signal); }
+  catch (error) {
+    // Herdr may already have sent the keystrokes when its caller is cancelled or times out.
+    if (!signal?.aborted && !(error as { killed?: boolean }).killed) throw error;
+    return pending;
+  }
   const until = Date.now() + 8000;
   do {
-    const receipt = codexReceipt(base, native.run);
-    if (receipt && receipt.seq > before && receipt.hash === hash) {
-      if (!receipt.accepted) throw new Error("The Codex app-server rejected the message; check the pane.");
-      return;
-    }
-    await sleep(100, undefined, { signal });
+    const accepted = acknowledged();
+    if (accepted === true) return;
+    if (accepted === false) throw new Error("The Codex app-server rejected the message; check the pane.");
+    if (signal?.aborted) break;
+    await sleep(100, undefined, { signal }).catch(error => { if (!signal?.aborted) throw error; });
   } while (Date.now() < until);
-  throw new Error("Codex did not confirm the submitted message. It may still be queued; check the pane before retrying.");
+  return pending;
 }
 
 export async function closeSurface(surface: string, session?: string): Promise<void> {

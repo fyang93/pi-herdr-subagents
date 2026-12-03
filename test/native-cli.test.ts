@@ -154,6 +154,30 @@ it("observes only Codex's selected thread and clears the interactive answer on a
   assert.equal(nativeSessionId(base), id);
 });
 
+it("keeps Codex TUI steer retries provisional but recognizes a definite rejection", t => {
+  const { base, native } = fixture(t, "codex", true);
+  const observer = observeCodex(base, native.run);
+  observer.request(JSON.stringify({ id: 0, method: "thread/start" }));
+  observer.response(JSON.stringify({ id: 0, result: { thread: { id } } }));
+  const text = "a queued follow-up";
+  const input = [{ type: "text", text }];
+  const cases = [
+    { message: "no active turn to steer" },
+    { message: "expected active turn id `old` but found `new`" },
+    { message: "cannot steer a compact turn", data: { codexErrorInfo: { activeTurnNotSteerable: { turnKind: "compact" } } } },
+    { message: "input must not be empty" },
+  ];
+  for (const [index, error] of cases.entries()) {
+    const seq = index + 1;
+    observer.request(JSON.stringify({ id: seq, method: "turn/steer", params: { threadId: id, input } }));
+    observer.response(JSON.stringify({ id: seq, error }));
+    assert.deepEqual(codexReceipt(base, native.run), { seq, hash: codexPromptHash(text), accepted: seq < 4 ? null : false });
+  }
+  observer.request(JSON.stringify({ id: 5, method: "turn/start", params: { threadId: id, input } }));
+  observer.response(JSON.stringify({ id: 5, result: { turn: { id: "next", status: "inProgress" } } }));
+  assert.equal(codexReceipt(base, native.run)?.accepted, true);
+});
+
 it("refuses malformed native loadouts", t => {
   const { base, loadout } = fixture(t, "codex", true);
   for (const native of [null, { ...loadout.native, kind: "invalid" }, { ...loadout.native, autoExit: undefined }]) {

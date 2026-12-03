@@ -239,6 +239,7 @@ interface RunningSubagent {
   completing?: boolean;
   agyDelivering?: boolean;
   codexDelivering?: boolean;
+  codexPending?: () => boolean;
   /** Delivered question files whose deletion failed; retried without sending twice. */
   questionCleanup?: Set<string>;
   noticeCleanup?: Set<string>;
@@ -437,6 +438,8 @@ function uniqueRunningName(base: string, registryNames?: Set<string>): string {
   }
 }
 
+const CODEX_PENDING = "Codex has not yet confirmed the submitted message. It may be queued in the pane; do not resend it. The pane stays open while its receipt is pending.";
+
 /** A message submitted to the child's Pi. */
 function steeredResult(running: RunningSubagent) {
   return {
@@ -480,12 +483,17 @@ async function steerLive(running: RunningSubagent, message: string, signal?: Abo
     } finally { running.agyDelivering = false; }
   }
   if (running.native === "codex") {
-    // Hold auto-close while Codex acknowledges Run/Steer. Once terminal input
-    // was submitted, never replay it on resume (it might have been accepted).
+    const pendingResult = (text: string) => ({
+      content: [{ type: "text" as const, text }],
+      details: { id: running.id, name: running.name, status: "pending" },
+    });
+    if (running.codexPending?.()) return pendingResult(`No new message was sent. ${CODEX_PENDING}`);
+    // Hold auto-close both during the handshake and while Codex may still
+    // process an unconfirmed submission in its own queue. Never replay it.
     running.codexDelivering = true;
     try {
-      await launchDeps.promptCodexAgent(running.herdrName, running.sessionFile, message, signal);
-      return steeredResult(running);
+      running.codexPending = await launchDeps.promptCodexAgent(running.herdrName, running.sessionFile, message, signal) || undefined;
+      return running.codexPending ? pendingResult(CODEX_PENDING) : steeredResult(running);
     } catch (error: any) {
       return fail(`Failed to deliver message to subagent "${running.name}": ${error?.message ?? String(error)}`);
     } finally { running.codexDelivering = false; }
@@ -626,7 +634,7 @@ async function launchSubagent(
   // And reserve the session: until the start finishes, a message to this name is refused as still starting.
   const sessionKey = resolve(subagentSessionFile);
   startingSessions.add(sessionKey);
-  let surface: string, herdrName: string;
+  let started: Awaited<ReturnType<typeof startTracked>>;
   try {
     // External CLI sessions cannot be seeded from the parent's Pi conversation.
     const sessionMode = def.cli ? "standalone" : def.sessionMode ?? "standalone";
@@ -692,7 +700,7 @@ async function launchSubagent(
       launch = { name: params.name, kind: "pi", args, env, cwd };
     }
     clearStaleMarkers(subagentSessionFile);
-    ({ surface, agent: herdrName } = await startTracked(launch, fullTask, opts.signal));
+    started = await startTracked(launch, fullTask, opts.signal);
   } finally {
     startingSessions.delete(sessionKey);
   }
@@ -702,8 +710,9 @@ async function launchSubagent(
     name: params.name,
     task: params.task,
     agent: params.agent,
-    surface,
-    herdrName,
+    surface: started.surface,
+    herdrName: started.agent,
+    codexPending: started.codexPending,
     startTime,
     sessionFile: subagentSessionFile,
     ...(claude ? { claudeSession: sessionUuid } : {}),
@@ -746,7 +755,7 @@ function track<T>(work: Promise<T>): Promise<T> {
  * A failed hand-over, shutdown or cancellation
  * closes the pane rather than leave it untracked.
  */
-function startTracked(launch: AgentLaunch, message: string, cancel?: AbortSignal): Promise<{ surface: string; agent: string }> {
+function startTracked(launch: AgentLaunch, message: string, cancel?: AbortSignal) {
   return track((async () => {
     const signal = cancel ? AbortSignal.any([getModuleAbortSignal(), cancel]) : getModuleAbortSignal();
     signal.throwIfAborted();
@@ -754,8 +763,10 @@ function startTracked(launch: AgentLaunch, message: string, cancel?: AbortSignal
     try {
       signal.throwIfAborted();
       if (launch.kind === "pi") publishInboxMessage(launch.env.PI_SUBAGENT_SESSION, message);
-      else if (launch.kind === "codex") await launchDeps.promptCodexAgent(started.agent, launch.env.PI_SUBAGENT_NATIVE_BASE, message, signal);
-      else await launchDeps.promptAgent(started.agent, message, signal);
+      else if (launch.kind === "codex") {
+        const codexPending = await launchDeps.promptCodexAgent(started.agent, launch.env.PI_SUBAGENT_NATIVE_BASE, message, signal);
+        if (codexPending) return { ...started, codexPending };
+      } else await launchDeps.promptAgent(started.agent, message, signal);
     } catch (error) {
       let session: string | undefined;
       if (launch.kind === "pi") session = resolve(launch.env.PI_SUBAGENT_SESSION);
@@ -764,7 +775,7 @@ function startTracked(launch: AgentLaunch, message: string, cancel?: AbortSignal
       await closeOrReport(launch.name, started.surface, undefined, session);
       throw error;
     }
-    return started;
+    return { ...started, codexPending: undefined };
   })());
 }
 
@@ -916,7 +927,7 @@ async function watchSubagent(
         holdExit: () => !!running.agyDelivering || agy.holdExit(),
       } : running.native === "agy" ? { holdExit: () => !!running.agyDelivering } : {}),
       ...(running.native === "codex" ? {
-        holdExit: () => !!running.codexDelivering,
+        holdExit: () => !!running.codexDelivering || !!running.codexPending?.(),
         isReplaced: () => currentNativeMarker(sessionFile, "codex-detached"),
       } : {}),
       onTick(status, pane) {
@@ -1159,7 +1170,8 @@ export default function subagentsExtension(pi: ExtensionAPI) {
             {
               type: "text",
               text:
-                `Sub-agent "${name}" launched and is now running in the background. ` +
+                `Sub-agent "${name}" launched in the background. ` +
+                (running.codexPending?.() ? `${CODEX_PENDING} ` : "") +
                 `Do NOT generate or assume any results — you have no idea what the sub-agent will do or produce. ` +
                 `The results will be delivered to you automatically as a steer message when the sub-agent finishes. ` +
                 `Until then, move on to other work or tell the user you're waiting.`,
@@ -1297,10 +1309,10 @@ export default function subagentsExtension(pi: ExtensionAPI) {
           const resumedSessionId = nativeSession ?? claudeSession ?? getSessionId(sessionPath) ?? name;
           startingSessions.add(sessionKey);
           // A resumed run is autonomous; a live child taken back keeps how it was launched.
-          const watchRun = (surface: string, herdrName: string, interactive = false): RunningSubagent => {
+          const watchRun = (surface: string, herdrName: string, interactive = false, codexPending?: () => boolean): RunningSubagent => {
             const running: RunningSubagent = {
               id: randomUUID().slice(0, 8), name, task: message, agent: loadout.agent ?? undefined,
-              surface, herdrName, startTime: Date.now(), sessionFile: sessionPath, interactive,
+              surface, herdrName, startTime: Date.now(), sessionFile: sessionPath, interactive, codexPending,
               ...(claudeSession ? { claudeSession } : {}),
               ...(loadout.native ? { native: loadout.native.kind } : {}),
             };
@@ -1334,12 +1346,12 @@ export default function subagentsExtension(pi: ExtensionAPI) {
             writeSubagentLoadout(sessionPath, resumedLoadout);
             clearStaleMarkers(sessionPath);
             const started = await startTracked(launch, message, deliverySignal);
-            running = watchRun(started.surface, started.agent);
+            running = watchRun(started.surface, started.agent, false, started.codexPending);
           } finally {
             startingSessions.delete(sessionKey);
           }
           return {
-            content: [{ type: "text", text: `Session "${name}" resumed.` }],
+            content: [{ type: "text", text: `Session "${name}" resumed.${running.codexPending?.() ? ` ${CODEX_PENDING}` : ""}` }],
             details: {
               id: running.id, name, sessionId: resumedSessionId, sessionFile: sessionPath,
               pane: running.surface, status: "started",

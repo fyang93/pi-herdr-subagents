@@ -2117,6 +2117,19 @@ describe("tool registration", () => {
             assert.match((await message("may have been queued")).details.error, /acknowledgment not observed/);
             assert.equal(child.codexDelivering, false);
             assert.equal(launches.length, 1, "a possibly accepted message must not be replayed by resume");
+            let outstanding = true, submissions = 0;
+            deps.promptCodexAgent = async () => { submissions++; return () => outstanding; };
+            assert.equal((await message("busy; let Codex queue it")).details.status, "pending");
+            const duplicate = await message("do not submit this until the first settles");
+            assert.match(duplicate.content[0].text, /No new message was sent/);
+            assert.equal(submissions, 1);
+            const waitSignal = new AbortController().signal;
+            await state.watchSubagent(child, waitSignal, { wait: async (_agent, _signal, options) => {
+              assert.equal(options.holdExit?.(), true, "the previous result must not close the pane while the input is queued");
+              outstanding = false;
+              assert.equal(options.holdExit?.(), false, "a definitive receipt releases the hold");
+              return { reason: "interrupted", exitCode: 1 };
+            } });
             deps.promptCodexAgent = send;
           }
           state.runningSubagents.clear();

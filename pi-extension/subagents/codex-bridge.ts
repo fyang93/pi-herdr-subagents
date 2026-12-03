@@ -18,12 +18,20 @@ const clear = (base: string, ...suffixes: string[]) => suffixes.forEach(suffix =
 export function codexReceipt(base: string, run: string) {
   try {
     const entry = JSON.parse(readFileSync(`${base}.codex-input`, "utf8"));
-    if (entry?.run === run && Number.isSafeInteger(entry.seq) && typeof entry.hash === "string") {
-      return { seq: entry.seq as number, hash: entry.hash as string, accepted: entry.accepted === true };
+    if (entry?.run === run && Number.isSafeInteger(entry.seq) && typeof entry.hash === "string" &&
+        (typeof entry.accepted === "boolean" || entry.accepted === null)) {
+      return { seq: entry.seq as number, hash: entry.hash as string, accepted: entry.accepted as boolean | null };
     }
   } catch { /* No acknowledgment yet. */ }
 }
 export const codexPromptHash = fingerprint;
+
+/** Codex's TUI retries these steer races or requeues the message itself. */
+function steerMayRetry(error: any): boolean {
+  return !!error && (error.data?.codexErrorInfo?.activeTurnNotSteerable != null ||
+    error.message === "no active turn to steer" ||
+    (typeof error.message === "string" && /^expected active turn id `[^`]+` but found `[^`]+`$/.test(error.message)));
+}
 
 /** Observe only the original TUI thread. No RPCs are created or answered here. */
 export function observeCodex(base: string, run: string, expected?: string, onSwitch?: (previous: string, next: string) => void) {
@@ -92,7 +100,8 @@ export function observeCodex(base: string, run: string, expected?: string, onSwi
           if (!turn && request.method === "turn/start" && result?.turn?.status === "inProgress") begin(result.turn.id);
           if (request.hash && request.seq !== undefined && request.seq > lastReceipt) {
             lastReceipt = request.seq;
-            file("codex-input", JSON.stringify({ run, seq: lastReceipt, hash: request.hash, accepted: !msg.error }));
+            const accepted = request.method === "turn/steer" && steerMayRetry(msg.error) ? null : !msg.error;
+            file("codex-input", JSON.stringify({ run, seq: lastReceipt, hash: request.hash, accepted }));
           }
         }
       } else if (method === "turn/started") {

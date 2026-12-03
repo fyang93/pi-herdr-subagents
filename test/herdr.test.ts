@@ -7,6 +7,8 @@ import assert from "node:assert/strict";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { codexPromptHash } from "../pi-extension/subagents/codex-bridge.ts";
+import { writeSubagentLoadout } from "../pi-extension/subagents/session.ts";
 
 // A fake herdr CLI: logs argv (calls separated by RS, args by NUL), answers from files in its dir.
 const dir = mkdtempSync(join(tmpdir(), "herdr-test-"));
@@ -281,6 +283,46 @@ it("keeps an unrecognized agy pane open at the identity deadline", async () => {
   assert.equal(result.reason, "error");
   assert.equal(result.preservePane, true);
   assert.match(result.errorMessage!, /Could not identify agy session/);
+});
+
+it("waits through a provisional Codex receipt and never resends an unconfirmed message", async () => {
+  const base = join(dir, "codex-input"), run = "native-run";
+  const text = "Next task", hash = codexPromptHash(text);
+  writeSubagentLoadout(base, {
+    native: { kind: "codex", run, autoExit: true, model: null },
+    agent: null, toolAllowlist: null, systemPromptMode: null, identity: null, spawnable: null, cwd: dir, agentDir: null,
+  });
+  const receipt = (seq: number, accepted: boolean | null, otherHash = hash) =>
+    writeFileSync(base + ".codex-input", JSON.stringify({ run, seq, hash: otherHash, accepted }));
+  const sends = () => calls().filter(c => c[0] === "agent" && c[1] === "prompt");
+  writeFileSync(log, "");
+  receipt(1, true); // An earlier submission of the same text is not an acknowledgment.
+  let finished = false;
+  const confirmation = herdr.promptCodexAgent("coder", base, text, AbortSignal.timeout(3000)).then(result => {
+    finished = true;
+    return result;
+  });
+  receipt(2, null);
+  await delay(150);
+  assert.equal(finished, false);
+  receipt(3, true);
+  assert.equal(await confirmation, undefined);
+  assert.equal(sends().length, 1);
+
+  const controller = new AbortController();
+  const submitted = herdr.promptCodexAgent("coder", base, text, controller.signal);
+  for (let i = 0; sends().length < 2 && i < 100; i++) await delay(10);
+  assert.equal(sends().length, 2);
+  receipt(4, null);
+  controller.abort();
+  const pending = await submitted;
+  if (typeof pending !== "function") assert.fail("aborted wait must retain the submitted message's receipt guard");
+  assert.ok(pending());
+  receipt(5, true);
+  assert.equal(pending(), false);
+  receipt(6, true, "unrelated");
+  assert.equal(pending(), false, "a later unrelated receipt cannot revive a settled submission");
+  assert.equal(sends().length, 2, "only the TUI may retry delivery");
 });
 
 it("does not close Codex on a completion revoked while a follow-up is being accepted", async () => {
