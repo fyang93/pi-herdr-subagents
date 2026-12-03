@@ -2031,14 +2031,17 @@ describe("tool registration", () => {
         const sessionFile: string = spawned.details.sessionFile;
         const { claude } = readSubagentLoadout(sessionFile)!;
         assert.equal(launch.kind, "claude");
-        assert.deepEqual(launch.env, {}, "nothing marks a nested pi as a subagent");
+        assert.deepEqual(launch.env, { PI_CLAUDE_HOOK_NODE: process.execPath, PI_CLAUDE_HOOK_BASE: spawned.details.sessionFile, PI_CLAUDE_HOOK_MODE: "auto" },
+          "only the plugin hook's variables; nothing marks a nested pi as a subagent");
         assert.deepEqual(launch.args.slice(0, 7), ["--session-id", claude!.session, "--dangerously-skip-permissions", "--model", "claude-sonnet-4-5", "--effort", "high"]);
         assert.equal(claude!.thinking, "high");
         assert.equal(launch.args[launch.args.indexOf("--append-system-prompt-file") + 1], `${sessionFile}.identity.md`);
         assert.equal(readFileSync(`${sessionFile}.identity.md`, "utf8"), "You review code.");
-        const settings = JSON.parse(launch.args[launch.args.indexOf("--settings") + 1]);
-        assert.deepEqual(Object.keys(settings.hooks), ["Stop"]);
-        assert.match(settings.hooks.Stop[0].hooks[0].command, /claude-hook\.ts' 'stop' 'auto' '/);
+        assert.ok(!launch.args.includes("--settings"), "--settings stays free for the profile");
+        const plugin = launch.args[launch.args.indexOf("--plugin-dir") + 1];
+        const hooks = JSON.parse(readFileSync(join(plugin, "hooks", "hooks.json"), "utf8")).hooks;
+        assert.deepEqual(Object.keys(hooks), ["Stop", "SessionEnd"]);
+        assert.ok(existsSync(join(plugin, ".claude-plugin", "plugin.json")));
         assert.ok(!launch.args.includes("--tools") && !launch.args.includes("-e"), "pi's tools and extensions do not apply");
         assert.equal(prompts.length, 1);
         assert.match(prompts[0][1], /review it/);
@@ -2157,7 +2160,8 @@ describe("tool registration", () => {
 
   it("claude-hook.ts ends an autonomous run at Stop, an interactive one when Claude exits", () => {
     const dir = createTestDir(), hook = fileURLToPath(new URL("../pi-extension/subagents/claude-hook.ts", import.meta.url));
-    const run = (event: string, mode: string, base: string, input = "") => execFileSync(process.execPath, [hook, event, mode, base], { input });
+    const run = (event: string, mode: string, base: string, input = "") =>
+      execFileSync(process.execPath, [hook, event], { input, env: { ...process.env, PI_CLAUDE_HOOK_BASE: base, PI_CLAUDE_HOOK_MODE: mode } });
     const stop = JSON.stringify({ last_assistant_message: "All done." });
     run("stop", "auto", join(dir, "auto"), stop);
     assert.deepEqual(JSON.parse(readFileSync(join(dir, "auto.exit"), "utf8")), { type: "done", summary: "All done." });
@@ -2167,6 +2171,9 @@ describe("tool registration", () => {
     assert.deepEqual(JSON.parse(readFileSync(join(dir, "kept.exit"), "utf8")), { type: "done", summary: "All done." });
     run("end", "keep", join(dir, "never"));
     assert.deepEqual(JSON.parse(readFileSync(join(dir, "never.exit"), "utf8")), { type: "done" });
+    run("end", "auto", join(dir, "auto-end"));
+    assert.equal(existsSync(join(dir, "auto-end.exit")), false, "an autonomous run ends at Stop, not SessionEnd");
+    execFileSync(process.execPath, [hook, "end"], { env: { ...process.env, PI_CLAUDE_HOOK_BASE: "" } }); // not a subagent: no-op
   });
 
   it("cwd only sets the start directory; a .pi/agent there never replaces the parent's config dir", async () => {

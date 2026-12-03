@@ -1,0 +1,6 @@
+{
+  "hooks": {
+    "Stop": [{ "hooks": [{ "type": "command", "command": "\"$PI_CLAUDE_HOOK_NODE\" \"${CLAUDE_PLUGIN_ROOT}/../claude-hook.ts\" stop" }] }],
+    "SessionEnd": [{ "hooks": [{ "type": "command", "command": "\"$PI_CLAUDE_HOOK_NODE\" \"${CLAUDE_PLUGIN_ROOT}/../claude-hook.ts\" end" }] }]
+  }
+}

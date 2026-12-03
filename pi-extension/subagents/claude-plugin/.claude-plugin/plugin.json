@@ -1,0 +1,4 @@
+{
+  "name": "pi-herdr-subagents",
+  "description": "Hands a Claude Code subagent's final answer to its pi parent."
+}

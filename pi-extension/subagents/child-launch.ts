@@ -75,23 +75,15 @@ export function subagentEnv(loadout: SubagentLoadout, opts: { name: string; sess
   return env;
 }
 
-const shellQuote = (value: string) => `'${value.replace(/'/g, `'\\''`)}'`;
-
-function claudeArgs(loadout: SubagentLoadout, claude: NonNullable<SubagentLoadout["claude"]>, sessionFile: string, autoExit: boolean, resume: boolean): string[] {
+function claudeArgs(loadout: SubagentLoadout, claude: NonNullable<SubagentLoadout["claude"]>, sessionFile: string, resume: boolean): string[] {
   const { session, model, thinking } = claude;
   const args = [resume ? "--resume" : "--session-id", session, "--dangerously-skip-permissions"];
   if (model) args.push("--model", model);
   if (thinking && ["low", "medium", "high", "xhigh", "max"].includes(thinking)) args.push("--effort", thinking);
   const identity = identityPath(loadout, sessionFile);
   if (identity) args.push(loadout.systemPromptMode === "replace" ? "--system-prompt-file" : "--append-system-prompt-file", identity);
-  const hook = (...hookArgs: string[]) => [{ hooks: [{
-    type: "command",
-    command: [process.execPath, join(DIR, "claude-hook.ts"), ...hookArgs, sessionFile].map(shellQuote).join(" "),
-  }] }];
-  const hooks = autoExit
-    ? { Stop: hook("stop", "auto") }
-    : { Stop: hook("stop", "keep"), SessionEnd: hook("end", "keep") };
-  args.push("--settings", JSON.stringify({ hooks }), ...(loadout.args ?? []));
+  // The plugin's hooks hand the answer back; --settings stays free for the profile's args.
+  args.push("--plugin-dir", join(DIR, "claude-plugin"), ...(loadout.args ?? []));
   return args;
 }
 
@@ -108,7 +100,8 @@ export async function prepareChildLaunch(
     return { name, cwd, ...launch, args: [...launch.args, ...(loadout.args ?? [])] };
   }
   if (loadout.claude) {
-    return { name, cwd, kind: "claude", args: claudeArgs(loadout, loadout.claude, sessionFile, autoExit, mode.kind === "resume"), env: {} };
+    const env = { PI_CLAUDE_HOOK_NODE: process.execPath, PI_CLAUDE_HOOK_BASE: sessionFile, PI_CLAUDE_HOOK_MODE: autoExit ? "auto" : "keep" };
+    return { name, cwd, kind: "claude", args: claudeArgs(loadout, loadout.claude, sessionFile, mode.kind === "resume"), env };
   }
 
   const args = ["--session", sessionFile, "-e", join(DIR, "subagent-done.ts")];
