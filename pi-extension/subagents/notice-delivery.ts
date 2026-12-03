@@ -26,7 +26,12 @@ export function createNoticeDelivery(getContext: () => ExtensionContext | null) 
     let batched = false;
     try { batched = runActive && getContext()?.isIdle() === false; } catch { /* stale context */ }
     try { pi.sendMessage(tracked, { triggerTurn: !batched }); }
-    catch { return false; }
+    catch {
+      // No receipt will follow a failed send. Keep supervising live children, but
+      // do not park a worker forever on the result of a child that already closed.
+      pendingResults.delete(id);
+      return false;
+    }
     if (batched) appended.add(id);
     return true;
   }

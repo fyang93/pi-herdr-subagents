@@ -11,11 +11,12 @@ Baseline: `40a960d`, branch `architecture/convergence` in a separate worktree. R
 | ADR-003: native sidecar protocol | Native writers and readers share IDs, run tokens and receipt format; removed the type-only session/launch cycle and the Herdr import of the relay executable. Private Herdr E2E passes. Review raised symlink mode inheritance in the shared writer; regular-file-only mode preservation now has a regression test. Readiness and agy checkpoints intentionally survive cleanup. `npm test`: 213 pass. |
 | ADR-004: persistence boundary | Moved Pi JSONL and display reads out of the durable store; migrated all callers and shared mailbox text/file parsing while keeping error policy. `npm test` (213), Pi runtime (26). Independent review highlighted the historical best-effort transcript I/O behavior; intentionally retained and documented. |
 | ADR-005: enforced module boundaries | CI checks source dependency order/inventory and runs Pi runtime contracts. Node 24 clean install: `npm test` (215) and Pi runtime (26); injected type-only edge to `index.ts` was rejected. Independent review checked AST coverage; documentation now links to the executable graph and states scope. |
+| Notice fault closure | A rejected immediate or held result no longer keeps an already-finished child pending forever. Both fault-injection tests failed before the fix; `npm test`: 217 pass after the fix. Independently reviewed; no automatic replay. |
 
 ## Optimization pool
 
 | Priority | Issue and disposition | Guard / limit |
 | --- | --- | --- |
-| Medium | Reduce direct entry-module test state mutation and reassess queued notices on transmit failures. | Need explicit stale-session vs live-delivery failure semantics; add fault injection before behavior change. |
+| Medium | Reduce direct entry-module test state mutation and reassess question cleanup if Pi rejects a held notice. | A question file is currently consumed when queued, not when the held notice is later transmitted. Changing retry/durability across parent failures requires a separate delivery contract and fault tests. |
 | Decision needed | `closeSurface` accepts an expected session but does not pass it to the Herdr close command; current watcher validates identity during observations and cancellation. | Herdr 0.9.5 `pane close --help` only takes `<pane_id>`. A separate status probe cannot make compare-and-close atomic. A stronger guarantee requires a backend API or an agreed shutdown/preservation policy. |
 | Defer | Broad Pi/Herdr API upgrades, file format migrations, stricter launch permissions and native UX changes. | Product decisions; outside behavior-preserving convergence. Real Codex/agy/Claude checks need installed/configured clients and may cost tokens. |
