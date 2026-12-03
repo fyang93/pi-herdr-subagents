@@ -10,17 +10,19 @@ Arrows point toward dependencies; all paths below are under `pi-extension/subage
 
 | Module | Owns | Direct local dependencies |
 | --- | --- | --- |
-| `index.ts` | Pi parent registration, spawn/resume orchestration, live run and lifecycle coordination | `agents`, `child-launch`, `session`, `render`, `herdr`, `native-cli`, `agy-observer`, `notice-delivery` |
+| `index.ts` | Pi parent registration, spawn/resume orchestration, live run and lifecycle coordination | `agents`, `child-launch`, `session`, `render`, `herdr`, `native-state`, `agy-observer`, `notice-delivery` |
 | `notice-delivery.ts` | Parent conversation delivery and result receipts, bound to Pi run events | none |
-| `agents.ts` | Discover/parse profiles, resolve model environment, tool selectors and delegation policy | `native-cli` (type) |
+| `agents.ts` | Discover/parse profiles, resolve model environment, tool selectors and delegation policy | `native-state` |
 | `child-launch.ts` | One translation of saved configuration into child argv/env for each CLI; Pi integration readiness for launches | `herdr`, `native-cli`, `session` (type) |
-| `herdr.ts` | Herdr subprocess and pane event socket, tab creation, launch/readiness, ownership observations and exit wait | `native-cli`, `codex-bridge`, `session` |
-| `session.ts` | Session seeding/reading and stats, persistent names/loadouts, inbox/questions, atomic sidecar writes | `native-cli` (type only; opposite of runtime dependency) |
+| `herdr.ts` | Herdr subprocess and pane event socket, tab creation, launch/readiness, ownership observations and exit wait | `native-state`, `session`; launches the relay as a subprocess |
+| `session.ts` | Session seeding/reading and stats, persistent names/loadouts, inbox/questions | `native-state`, `sidecar-file` |
 | `subagent-done.ts` | Pi child settlement, inbox receipts, unanswered questions, nested-child auto-exit | `session`; process-global child count from the active parent entry |
-| `native-cli.ts` | agy/Codex launch flags and native-ID sidecar lookup | `agy-observer`, `session` |
-| `agy-observer.ts` | Evidence for the active agy conversation and settled answer (log + transcript + pane state) | `session` |
-| `codex-bridge.ts` | Private relay, app-server thread/turn events and input acknowledgements | `session` |
-| `claude-hook.ts` | Standalone Claude Stop / SessionEnd hook writing the completion receipt | none |
+| `native-cli.ts` | agy/Codex launch flags | `agy-observer`, `native-state` (type) |
+| `native-state.ts` | Native loadout shape, shared session-ID validation, readiness, detach and input receipt sidecars | `sidecar-file` |
+| `agy-observer.ts` | Evidence for the active agy conversation and settled answer (log + transcript + pane state) | `native-state`, `sidecar-file` |
+| `codex-bridge.ts` | Private relay and app-server thread/turn observation | `session`, `native-state`, `sidecar-file` |
+| `claude-hook.ts` | Standalone Claude Stop / SessionEnd hook writing the completion receipt | `sidecar-file` |
+| `sidecar-file.ts` | Atomic file publication and permission preservation for existing regular files | none |
 | `render.ts` | Widget, tool-call and custom-message rendering, user-facing usage formatting | `agents`, `session` |
 
 Flow: profile → resolve and persist loadout + parent-scoped name → launch or adopt exact child session → watch pane and completion evidence → deliver result/questions/status to parent. Pi replies use the active branch rather than the transcript tail. agy and Codex each have different evidence for session ownership and completion; similar filenames do not make those protocols interchangeable.
@@ -44,3 +46,4 @@ Configuration: profiles use project-over-global discovery; model expansion check
 
 - **ADR-001 — Replay loadout through one launch planner.** Chosen over a strategy hierarchy or extracting only Pi flags: the same planner dispatches both spawn/resume to backend-specific CLI flags, and scopes initial Pi model, thinking and skills to spawn. Identity materialization is shared by Pi/Claude; their flags and auth semantics are not. Existing snapshots and child argv/env contracts stay intact. `index.ts` still owns reservation, persistence, adoption and supervision.
 - **ADR-002 — Own parent notice delivery separately from child supervision.** One state machine owns hold/release, append/consume and retained-result IDs. It attaches to the same Pi events and extends the live child count until the result enters the conversation. Do not collapse this into an inbox: receipts have a different owner and event boundary.
+- **ADR-003 — Share the persisted native wire contract, not the observers.** Canonical UUID validation, readiness, detach and input receipts live below Herdr/observer code. The durable ID survives between runs; readiness is valid only for its run token and is published after the ID. Keep agy checkpoint files available to an adopting supervisor; observers do not agree on what proves completion. Atomic replacement is per file, not a transaction across sidecars.

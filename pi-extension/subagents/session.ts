@@ -1,5 +1,4 @@
 import {
-  chmodSync,
   closeSync,
   fstatSync,
   mkdirSync,
@@ -7,20 +6,16 @@ import {
   readdirSync,
   readFileSync,
   readSync,
-  renameSync,
   rmSync,
-  statSync,
   writeFileSync,
 } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { dirname, join } from "node:path";
 import type { FileEntry, SessionEntry } from "@earendil-works/pi-coding-agent";
-import type { NativeCli } from "./native-cli.ts";
+import { isNativeCli, type NativeLoadout } from "./native-state.ts";
+import { writeAtomicFile } from "./sidecar-file.ts";
 
 export type SeededSubagentSessionMode = "lineage-only" | "fork";
-
-export const isNativeSessionId = (id: unknown): id is string =>
-  typeof id === "string" && /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(id);
 
 /**
  * The active branch up to the turn that spawns the fork: the assistant message holding
@@ -96,27 +91,12 @@ export interface SubagentLoadout {
    */
   claude?: { session: string; model: string | null; thinking?: string | null };
   /** The CLI owns its transcript and assigns the session ID, recorded separately. */
-  native?: { kind: NativeCli; model: string | null; thinking?: string | null; run: string; autoExit: boolean };
+  native?: NativeLoadout;
 }
 
 /** Path of the loadout sidecar written next to a subagent session file. */
 export function loadoutSidecarPath(sessionFile: string): string {
   return `${sessionFile}.loadout.json`;
-}
-
-/** Replace a sidecar only after the complete write succeeds, preserving existing permissions. */
-export function writeAtomicFile(file: string, content: string): void {
-  const mode = statSync(file, { throwIfNoEntry: false })?.mode;
-  const tmp = `${file}.${randomUUID()}.tmp`;
-  try {
-    writeFileSync(tmp, content, { encoding: "utf8", mode: 0o600, flag: "wx" });
-    if (mode !== undefined) chmodSync(tmp, mode & 0o777);
-    renameSync(tmp, file);
-  } catch (error) {
-    try { rmSync(tmp, { force: true }); }
-    catch (cleanupError) { console.warn(`Could not remove temporary sidecar ${tmp}: ${cleanupError}`); }
-    throw error;
-  }
 }
 
 /** Persist a subagent's resolved loadout beside its session file; a failure fails the launch. */
@@ -140,7 +120,7 @@ export function readSubagentLoadout(sessionFile: string): SubagentLoadout | null
       (parsed.claude === undefined || (typeof parsed.claude?.session === "string" && isNullableString(parsed.claude.model) &&
         (parsed.claude.thinking === undefined || isNullableString(parsed.claude.thinking)))) &&
       (parsed.native === undefined || (parsed.claude === undefined &&
-        (parsed.native?.kind === "agy" || parsed.native?.kind === "codex") && isNullableString(parsed.native.model) &&
+        isNativeCli(parsed.native?.kind) && isNullableString(parsed.native.model) &&
         (parsed.native.thinking === undefined || isNullableString(parsed.native.thinking)) &&
         typeof parsed.native.run === "string" && typeof parsed.native.autoExit === "boolean"));
     return valid ? (parsed as SubagentLoadout) : null;

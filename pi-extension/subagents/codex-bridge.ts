@@ -1,30 +1,17 @@
 /** A private, transparent WebSocket ↔ stdio transport for Codex's native TUI. */
 import { execFile, spawn } from "node:child_process";
-import { createHash } from "node:crypto";
-import { readFileSync, rmdirSync, rmSync } from "node:fs";
+import { rmdirSync, rmSync } from "node:fs";
 import { createServer } from "node:http";
 import { isAbsolute, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
-import { readSubagentLoadout, writeAtomicFile } from "./session.ts";
+import { readSubagentLoadout } from "./session.ts";
+import { codexPromptHash, isNativeSessionId, recordCodexDetach, recordCodexReceipt, recordNativeSession } from "./native-state.ts";
+import { writeAtomicFile } from "./sidecar-file.ts";
 
 const FILE = fileURLToPath(import.meta.url);
-const ID = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i;
 const MAX_MESSAGE = 128 * 1024 * 1024; // Codex's own remote transport limit.
-// Codex's composer trims pasted input before emitting the request.
-const fingerprint = (message: string) => createHash("sha256").update(message.replaceAll("\r\n", "\n").trim()).digest("hex");
 const clear = (base: string, ...suffixes: string[]) => suffixes.forEach(suffix => rmSync(`${base}.${suffix}`, { force: true }));
-
-export function codexReceipt(base: string, run: string) {
-  try {
-    const entry = JSON.parse(readFileSync(`${base}.codex-input`, "utf8"));
-    if (entry?.run === run && Number.isSafeInteger(entry.seq) && typeof entry.hash === "string" &&
-        (typeof entry.accepted === "boolean" || entry.accepted === null)) {
-      return { seq: entry.seq as number, hash: entry.hash as string, accepted: entry.accepted as boolean | null };
-    }
-  } catch { /* No acknowledgment yet. */ }
-}
-export const codexPromptHash = fingerprint;
 
 /** Codex's TUI retries these steer races or requeues the message itself. */
 function steerMayRetry(error: any): boolean {
@@ -49,17 +36,16 @@ export function observeCodex(base: string, run: string, expected?: string, onSwi
     return native?.kind === "codex" && native.run === run ? native : undefined;
   };
   const select = (id: unknown) => {
-    if (typeof id !== "string" || !ID.test(id)) return;
+    if (!isNativeSessionId(id)) return;
     if ((expected && id !== expected) || (thread && id !== thread)) {
       detached = true;
-      file("codex-detached", run);
+      recordCodexDetach(base, run);
       if (thread) onSwitch?.(thread, id);
       return;
     }
     if (!thread) {
       thread = id;
-      file("native-id", id);
-      file("native-ready", run);
+      recordNativeSession(base, run, id);
     }
   };
   const begin = (id: unknown) => {
@@ -78,7 +64,7 @@ export function observeCodex(base: string, run: string, expected?: string, onSwi
         pending.set(id, { method });
       } else if ((method === "turn/start" || method === "turn/steer") && thread && params?.threadId === thread) {
         const texts = Array.isArray(params.input) && params.input.filter((part: any) => part?.type === "text" && typeof part.text === "string");
-        const hash = texts && texts.length === 1 ? fingerprint(texts[0].text) : undefined;
+        const hash = texts && texts.length === 1 ? codexPromptHash(texts[0].text) : undefined;
         pending.set(id, { method, hash, seq: ++seq });
       }
     },
@@ -101,7 +87,7 @@ export function observeCodex(base: string, run: string, expected?: string, onSwi
           if (request.hash && request.seq !== undefined && request.seq > lastReceipt) {
             lastReceipt = request.seq;
             const accepted = request.method === "turn/steer" && steerMayRetry(msg.error) ? null : !msg.error;
-            file("codex-input", JSON.stringify({ run, seq: lastReceipt, hash: request.hash, accepted }));
+            recordCodexReceipt(base, run, { seq: lastReceipt, hash: request.hash, accepted });
           }
         }
       } else if (method === "turn/started") {
@@ -146,7 +132,7 @@ function reportSwitch(previous: string, next: string): void {
 
 async function relay(dir: string, expected?: string) {
   const { PI_SUBAGENT_NATIVE_BASE: base, PI_SUBAGENT_NATIVE_RUN: run } = process.env;
-  if (!base || !isAbsolute(base) || !run || !isAbsolute(dir) || (expected && !ID.test(expected))) throw new Error("Invalid Codex bridge launch");
+  if (!base || !isAbsolute(base) || !run || !isAbsolute(dir) || (expected && !isNativeSessionId(expected))) throw new Error("Invalid Codex bridge launch");
   const native = readSubagentLoadout(base)?.native;
   if (native?.kind !== "codex" || native.run !== run) throw new Error("Obsolete Codex bridge launch");
   const { WebSocketServer } = await import("ws");

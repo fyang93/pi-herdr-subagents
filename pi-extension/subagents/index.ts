@@ -54,7 +54,7 @@ import {
   type SessionStats,
   type SubagentLoadout,
 } from "./session.ts";
-import { nativeSessionId, type NativeCli } from "./native-cli.ts";
+import { clearNativeInputState, codexDetached, isNativeCli, nativeRunReady, nativeSessionId, type NativeCli } from "./native-state.ts";
 import { checkPiIntegration, EXTENSION_FILE, prepareChildLaunch } from "./child-launch.ts";
 import { observeAgy } from "./agy-observer.ts";
 import { createNoticeDelivery } from "./notice-delivery.ts";
@@ -245,10 +245,8 @@ interface RunningSubagent {
 const ownSession = (running: Pick<RunningSubagent, "claudeSession" | "native" | "sessionFile">) =>
   running.native ? nativeSessionId(running.sessionFile) : running.claudeSession ?? resolve(running.sessionFile);
 
-function currentNativeMarker(base: string, suffix: string): boolean {
-  try { return readFileSync(`${base}.${suffix}`, "utf8") === readSubagentLoadout(base)?.native?.run; }
-  catch { return false; }
-}
+const nativeRun = (base: string) => readSubagentLoadout(base)?.native?.run;
+const currentCodexDetached = (base: string) => codexDetached(base, nativeRun(base));
 
 /** All currently running subagents, keyed by id. */
 const runningSubagents = new Map<string, RunningSubagent>();
@@ -362,7 +360,7 @@ async function steerLive(running: RunningSubagent, message: string, signal?: Abo
   let reported = false;
   void running.watching?.then(() => { reported = true; });
   const finishing = () => !runningSubagents.has(running.id) || running.completing ||
-    (running.native === "codex" ? currentNativeMarker(running.sessionFile, "codex-detached") :
+    (running.native === "codex" ? currentCodexDetached(running.sessionFile) :
       [".exit", ".exiting"].some((marker) => existsSync(running.sessionFile + marker)));
   if (finishing()) {
     while (!reported) await delay(100, undefined, { signal });
@@ -452,7 +450,8 @@ async function messageInOrder<T>(sessionKey: string, signal: AbortSignal, send: 
 
 /** Clear the previous run's markers and inbox. */
 function clearStaleMarkers(sessionFile: string): void {
-  for (const marker of [".exit", ".exiting", ".paused", ".ask", ".inbox", ".answer", ".codex-input", ".codex-detached"]) rmSync(sessionFile + marker, { recursive: true, force: true });
+  for (const marker of [".exit", ".exiting", ".paused", ".ask", ".inbox", ".answer"]) rmSync(sessionFile + marker, { recursive: true, force: true });
+  clearNativeInputState(sessionFile);
 }
 
 /** A session file's entries, parsed leniently as Pi does; none when it cannot be read. */
@@ -499,7 +498,7 @@ async function launchSubagent(
   const startTime = Date.now();
   const id = randomUUID().slice(0, 8);
   const claude = def.cli === "claude";
-  const native = def.cli === "agy" || def.cli === "codex" ? def.cli : undefined;
+  const native = isNativeCli(def.cli) ? def.cli : undefined;
   const selectedModel = params.model ?? resolveModelEnv(def.model, ctx.cwd);
   // External CLIs accept their own model names and do not inherit Pi's model.
   const effectiveModel = claude ? selectedModel?.replace(/^anthropic\//, "") :
@@ -734,7 +733,7 @@ async function watchSubagent(
       ...(running.claudeSession ? { exitGrace: 0 } : {}),
       ...(running.native ? {
         exitGrace: 1000, useAnswerOnExit: true, identityTimeout: 60_000,
-        isReady: () => currentNativeMarker(sessionFile, "native-ready"),
+        isReady: () => nativeRunReady(sessionFile, nativeRun(sessionFile)),
       } : {}),
       ...(agy ? {
         observe: (pane) => agy.tick(pane, (surface, id) => reportAgySession(surface, id, supervision)),
@@ -743,7 +742,7 @@ async function watchSubagent(
       } : running.native === "agy" ? { holdExit: () => !!running.agyDelivering } : {}),
       ...(running.native === "codex" ? {
         holdExit: () => !!running.codexDelivering || !!running.codexPending?.(),
-        isReplaced: () => currentNativeMarker(sessionFile, "codex-detached"),
+        isReplaced: () => currentCodexDetached(sessionFile),
       } : {}),
       onTick(status, pane) {
         if (pane) running.surface = pane;  // the pane may have moved
@@ -756,7 +755,7 @@ async function watchSubagent(
     });
 
     running.completing = true;
-    preservePane = result.preservePane === true || (running.native === "codex" && currentNativeMarker(sessionFile, "codex-detached"));
+    preservePane = result.preservePane === true || (running.native === "codex" && currentCodexDetached(sessionFile));
     const elapsed = Math.floor((Date.now() - startTime) / 1000);
 
     if (result.reason === "interrupted") {
@@ -801,7 +800,7 @@ async function watchSubagent(
   } catch (err: any) {
     running.completing = true;
     if (!preservePane && (!agy || (supervision.aborted && !agy.isReplaced())) &&
-        !(running.native === "codex" && currentNativeMarker(sessionFile, "codex-detached"))) {
+        !(running.native === "codex" && currentCodexDetached(sessionFile))) {
       // Cancelled before the watcher saw a move or another session in the pane: look again, to close
       // the pane where the agent is now, and never one now hosting another session.
       const found = await (deps.status ?? agentStatus)(running.herdrName);

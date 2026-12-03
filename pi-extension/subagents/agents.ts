@@ -6,7 +6,7 @@ import { getAgentDir, parseFrontmatter } from "@earendil-works/pi-coding-agent";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { parseEnv } from "node:util";
-import type { NativeCli } from "./native-cli.ts";
+import { NATIVE_CLIS, type NativeCli } from "./native-state.ts";
 
 type SubagentSessionMode = "standalone" | "lineage-only" | "fork";
 export type ThinkingProfile = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
@@ -135,7 +135,7 @@ function parseAgentDefinition(content: string, fallbackName: string): AgentDefin
     cwd: field("cwd"),
     body: body.trim() || undefined,
     disableModelInvocation: frontmatter["disable-model-invocation"] === true,
-    cli: oneOf(field("cli"), ["claude", "agy", "codex"] as const),
+    cli: oneOf(field("cli"), ["claude", ...NATIVE_CLIS] as const),
   };
 }
 

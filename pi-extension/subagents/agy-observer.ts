@@ -2,7 +2,8 @@ import { createHash } from "node:crypto";
 import { closeSync, constants, existsSync, fstatSync, openSync, readSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { isNativeSessionId, writeAtomicFile } from "./session.ts";
+import { isNativeSessionId, recordNativeSession } from "./native-state.ts";
+import { writeAtomicFile } from "./sidecar-file.ts";
 
 const runLog = (base: string, run: string) => `${base}.agy-${run}.log`;
 const statePath = (base: string) => `${base}.agy-start.json`;
@@ -127,8 +128,7 @@ export function observeAgy(base: string, run: string, autoExit: boolean) {
       if (reported !== pane.pane) {
         try {
           if (!pane.session) await report(pane.pane, id);
-          writeAtomicFile(`${base}.native-id`, id);
-          writeAtomicFile(`${base}.native-ready`, run);
+          recordNativeSession(base, run, id);
           reported = pane.pane;
         } catch { return; }
       }
