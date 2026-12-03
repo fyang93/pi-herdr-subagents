@@ -5,7 +5,7 @@ import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSyn
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { nativeLaunch } from "../pi-extension/subagents/native-cli.ts";
-import { observeAgy } from "../pi-extension/subagents/agy-observer.ts";
+import { observeAgy, waitForAgyInput } from "../pi-extension/subagents/agy-observer.ts";
 import { readSubagentLoadout, writeSubagentLoadout } from "../pi-extension/subagents/session-store.ts";
 import {
   clearNativeInputState, codexDetached, codexPromptHash, codexReceipt,
@@ -208,4 +208,20 @@ it("refuses malformed native loadouts", t => {
     writeFileSync(base + ".loadout.json", JSON.stringify({ ...loadout, native }));
     assert.equal(readSubagentLoadout(base), null);
   }
+});
+
+it("holds agy's first prompt until its post-login setup, then proceeds after the timeout", async t => {
+  const dir = mkdtempSync(join(tmpdir(), "agy-input-test-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const log = join(dir, "run.log");
+  writeFileSync(log, "I1203 20:42:54.431721     176 manager.go:1718] Reloading system slash commands\n");
+  let done = false;
+  const waiting = waitForAgyInput(log, undefined, 5000).then(() => { done = true; });
+  await new Promise(resolve => setTimeout(resolve, 300));
+  assert.equal(done, false);
+  appendFileSync(log, "I1203 20:42:58.296823     210 manager.go:1813] SetCycleMode called: auto\n");
+  await waiting;
+  const started = Date.now();
+  await waitForAgyInput(join(dir, "missing.log"), undefined, 300);
+  assert.ok(Date.now() - started >= 300);
 });

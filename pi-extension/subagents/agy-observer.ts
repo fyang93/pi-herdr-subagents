@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { closeSync, constants, existsSync, fstatSync, openSync, readSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 import { isNativeSessionId, recordNativeSession } from "./native-state.ts";
 import { writeAtomicFile } from "./sidecar-file.ts";
 
@@ -49,6 +50,19 @@ export function prepareAgyRun(base: string, run: string, session?: string): stri
   try { writeAtomicFile(statePath(base), JSON.stringify({ run, session, after } satisfies RunStart)); }
   catch (error) { rmSync(log, { force: true }); throw error; }
   return log;
+}
+
+/** agy drops keystrokes typed before its post-login setup selects the cycle mode. */
+const INPUT_READY = /^[IWEF]\d{4} \d\d:\d\d:\d\d\.\d+\s+\d+ manager\.go:\d+\] SetCycleMode called: \S+$/m;
+
+/** Wait until a fresh agy accepts input, judged from its private log; after `timeout`, proceed anyway. */
+export async function waitForAgyInput(log: string, signal?: AbortSignal, timeout = 30_000): Promise<void> {
+  const until = Date.now() + timeout;
+  while (Date.now() < until) {
+    try { if (INPUT_READY.test(readBounded(log, 4 * 1024 * 1024, true))) return; }
+    catch { /* Not written yet. */ }
+    await sleep(100, undefined, { signal });
+  }
 }
 
 function readRun(base: string, run: string): RunStart | undefined {

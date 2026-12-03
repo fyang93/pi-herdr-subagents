@@ -53,14 +53,14 @@ import {
 import { getSessionId, readSessionStats, seedSubagentSessionFile, type SessionStats } from "./pi-session.ts";
 import { clearNativeInputState, codexDetached, isNativeCli, nativeRunReady, nativeSessionId, type NativeCli } from "./native-state.ts";
 import { checkPiIntegration, EXTENSION_FILE, prepareChildLaunch } from "./child-launch.ts";
-import { observeAgy } from "./agy-observer.ts";
+import { observeAgy, waitForAgyInput } from "./agy-observer.ts";
 import { createNoticeDelivery } from "./notice-delivery.ts";
 import { createModuleLifecycle } from "./lifecycle.ts";
 
 // Decide before any process-global writes: a skipped worktree copy must not replace the
 // active copy's abort controller or child counter merely by being imported.
 const INERT_COPY = anotherCopyLoaded();
-const launchDeps = { startAgent, promptAgent, promptCodexAgent, findSessionAgent, watchSubagent };
+const launchDeps = { startAgent, promptAgent, promptCodexAgent, findSessionAgent, watchSubagent, waitForAgyInput };
 
 const SubagentParams = Type.Object({
   agent: Type.String({
@@ -611,7 +611,10 @@ function startTracked(launch: AgentLaunch, message: string, signal: AbortSignal)
       else if (launch.kind === "codex") {
         const codexPending = await launchDeps.promptCodexAgent(started.agent, launch.env.PI_SUBAGENT_NATIVE_BASE, message, signal);
         if (codexPending) return { ...started, codexPending };
-      } else await launchDeps.promptAgent(started.agent, message, signal);
+      } else {
+        if (launch.kind === "agy") await launchDeps.waitForAgyInput(launch.args[launch.args.indexOf("--log-file") + 1], signal);
+        await launchDeps.promptAgent(started.agent, message, signal);
+      }
     } catch (error) {
       let session: string | undefined;
       if (launch.kind === "pi") session = resolve(launch.env.PI_SUBAGENT_SESSION);
