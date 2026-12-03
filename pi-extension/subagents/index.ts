@@ -542,6 +542,7 @@ async function launchSubagent(
       agentDir,
       ...(claude ? { claude: { session: sessionUuid, model: effectiveModel ?? null, thinking: thinking ?? null } } : {}),
       ...(native ? { native: { kind: native, model: effectiveModel ?? null, thinking: thinking ?? null, run: randomUUID(), autoExit: !!def.autoExit } } : {}),
+      ...(def.args ? { args: def.args } : {}),
     };
     writeSubagentLoadout(subagentSessionFile, loadout);
     const launch = await prepareChildLaunch(params.name, subagentSessionFile, cwd, loadout, {

@@ -31,6 +31,8 @@ interface AgentDefaults {
   disableModelInvocation?: boolean;
   /** Run the agent in a supported external CLI instead of Pi. */
   cli?: "claude" | NativeCli;
+  /** Extra command-line arguments appended to the child's launch and resume. */
+  args?: string[];
 }
 
 type AgentSource = "global" | "project";
@@ -136,7 +138,14 @@ function parseAgentDefinition(content: string, fallbackName: string): AgentDefin
     body: body.trim() || undefined,
     disableModelInvocation: frontmatter["disable-model-invocation"] === true,
     cli: oneOf(field("cli"), ["claude", ...NATIVE_CLIS] as const),
+    args: parseArgs(frontmatter.args),
   };
+}
+
+/** Each list item is one argument; a single value is one argument. */
+function parseArgs(value: unknown): string[] | undefined {
+  if (value == null) return undefined;
+  return Array.isArray(value) ? value.map(String) : [String(value)];
 }
 
 export function discoverAgentDefinitions(cwd = process.cwd()): ListedAgentDefinition[] {

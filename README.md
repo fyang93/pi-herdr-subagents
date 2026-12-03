@@ -94,6 +94,7 @@ You are a specialized agent that does X...
 | `cwd` | string | Default working directory; see [Role folders](#role-folders) |
 | `disable-model-invocation` | boolean | Hide from `subagents_list`, but allow explicit spawning |
 | `cli` | string | Omit for Pi; `claude` for [Claude Code](#claude-code-agents), `agy` or `codex` for [Antigravity or Codex](#antigravity-and-codex-agents) |
+| `args` | string or string[] | Extra command-line arguments appended last to the child's launch and resume, for any `cli`. Each list item is one argument; a single string is one argument |
 
 ### Auto-exit
 

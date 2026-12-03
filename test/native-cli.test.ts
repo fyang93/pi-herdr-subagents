@@ -6,6 +6,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { nativeLaunch } from "../pi-extension/subagents/native-cli.ts";
 import { observeAgy, waitForAgyInput } from "../pi-extension/subagents/agy-observer.ts";
+import { prepareChildLaunch } from "../pi-extension/subagents/child-launch.ts";
+import { loadAgentDefaults } from "../pi-extension/subagents/agents.ts";
 import { readSubagentLoadout, writeSubagentLoadout } from "../pi-extension/subagents/session-store.ts";
 import {
   clearNativeInputState, codexDetached, codexPromptHash, codexReceipt,
@@ -224,4 +226,23 @@ it("holds agy's first prompt until its post-login setup, then proceeds after the
   const started = Date.now();
   await waitForAgyInput(join(dir, "missing.log"), undefined, 300);
   assert.ok(Date.now() - started >= 300);
+});
+
+it("appends profile args to every CLI's launch, unchanged and last", async t => {
+  const dir = mkdtempSync(join(tmpdir(), "profile-args-test-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  mkdirSync(join(dir, ".pi", "agents"), { recursive: true });
+  writeFileSync(join(dir, ".pi", "agents", "a.md"), "---\nname: a\nargs:\n  - -c\n  - sandbox_mode=\"x y\"\n---\n");
+  writeFileSync(join(dir, ".pi", "agents", "b.md"), "---\nname: b\nargs: --flag\n---\n");
+  assert.deepEqual(loadAgentDefaults("a", dir)?.args, ["-c", 'sandbox_mode="x y"']);
+  assert.deepEqual(loadAgentDefaults("b", dir)?.args, ["--flag"]);
+  const args = ["--extra", "a b"];
+  const base = { agent: "a", toolAllowlist: null, systemPromptMode: null, identity: null, spawnable: null, cwd: dir, agentDir: dir, args } as const;
+  const launches = [
+    await prepareChildLaunch("p", join(dir, "p"), dir, { ...base }, { kind: "spawn", autoExit: true }),
+    await prepareChildLaunch("c", join(dir, "c"), dir, { ...base, claude: { session: id, model: null } }, { kind: "spawn", autoExit: true }),
+    await prepareChildLaunch("x", join(dir, "x"), dir, { ...base, native: { kind: "codex", model: null, run: "r", autoExit: true } }, { kind: "spawn", autoExit: true }),
+    await prepareChildLaunch("g", join(dir, "g"), dir, { ...base, native: { kind: "agy", model: null, run: "r", autoExit: true } }, { kind: "spawn", autoExit: true }),
+  ];
+  for (const launch of launches) assert.deepEqual(launch.args.slice(-2), args, launch.kind);
 });

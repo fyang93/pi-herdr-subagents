@@ -43,6 +43,8 @@ export interface SubagentLoadout {
   claude?: { session: string; model: string | null; thinking?: string | null };
   /** The CLI owns its transcript and assigns the session ID, recorded separately. */
   native?: NativeLoadout;
+  /** Profile `args` appended to every launch and resume; absent in older snapshots. */
+  args?: string[];
 }
 
 /** Path of the loadout sidecar written next to a subagent session file. */
@@ -68,6 +70,7 @@ export function readSubagentLoadout(sessionFile: string): SubagentLoadout | null
       (parsed.systemPromptMode === null || parsed.systemPromptMode === "append" || parsed.systemPromptMode === "replace") &&
       (parsed.spawnable === null || (Array.isArray(parsed.spawnable) && parsed.spawnable.every((name: unknown) => typeof name === "string"))) &&
       (parsed.interactive === undefined || typeof parsed.interactive === "boolean") &&
+      (parsed.args === undefined || (Array.isArray(parsed.args) && parsed.args.every((arg: unknown) => typeof arg === "string"))) &&
       (parsed.claude === undefined || (typeof parsed.claude?.session === "string" && isNullableString(parsed.claude.model) &&
         (parsed.claude.thinking === undefined || isNullableString(parsed.claude.thinking)))) &&
       (parsed.native === undefined || (parsed.claude === undefined &&

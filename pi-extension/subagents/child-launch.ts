@@ -91,7 +91,7 @@ function claudeArgs(loadout: SubagentLoadout, claude: NonNullable<SubagentLoadou
   const hooks = autoExit
     ? { Stop: hook("stop", "auto") }
     : { Stop: hook("stop", "keep"), SessionEnd: hook("end", "keep") };
-  args.push("--settings", JSON.stringify({ hooks }));
+  args.push("--settings", JSON.stringify({ hooks }), ...(loadout.args ?? []));
   return args;
 }
 
@@ -103,7 +103,10 @@ export async function prepareChildLaunch(
   name: string, sessionFile: string, cwd: string, loadout: SubagentLoadout, mode: LaunchMode,
 ): Promise<AgentLaunch> {
   const autoExit = mode.kind === "resume" || mode.autoExit;
-  if (loadout.native) return { name, cwd, ...nativeLaunch(loadout.native, sessionFile, mode.kind === "resume" ? mode.nativeSession : undefined) };
+  if (loadout.native) {
+    const launch = nativeLaunch(loadout.native, sessionFile, mode.kind === "resume" ? mode.nativeSession : undefined);
+    return { name, cwd, ...launch, args: [...launch.args, ...(loadout.args ?? [])] };
+  }
   if (loadout.claude) {
     return { name, cwd, kind: "claude", args: claudeArgs(loadout, loadout.claude, sessionFile, autoExit, mode.kind === "resume"), env: {} };
   }
@@ -116,6 +119,7 @@ export async function prepareChildLaunch(
   }
   applyLoadoutToArgs(args, loadout, sessionFile);
   args.push(...await integrationArgs(loadout.agentDir ?? getAgentDir()));
+  args.push(...(loadout.args ?? []));
   const env = subagentEnv(loadout, { name, sessionFile, autoExit });
   if (mode.kind === "spawn" && mode.skills) env.PI_SUBAGENT_SKILLS = mode.skills;
   return { name, cwd, kind: "pi", args, env };
