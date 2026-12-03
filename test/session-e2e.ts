@@ -11,7 +11,7 @@ import { fileURLToPath } from "node:url";
 import { setTimeout as sleep } from "node:timers/promises";
 import { closeSurface, startAgent, waitForExit } from "../pi-extension/subagents/herdr.ts";
 
-import { pendingInboxMessages, publishInboxMessage } from "../pi-extension/subagents/session.ts";
+import { pendingInboxMessages, publishInboxMessage } from "../pi-extension/subagents/session-store.ts";
 
 assert.notEqual(process.platform, "win32", "This private PTY fixture needs a POSIX shell.");
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), "..");

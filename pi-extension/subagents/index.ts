@@ -1,10 +1,10 @@
-import type { ExtensionAPI, ExtensionContext, FileEntry } from "@earendil-works/pi-coding-agent";
-import { getAgentDir, parseSessionEntries } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { Type, type Static } from "typebox";
 import { join, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
-import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, realpathSync, rmSync } from "node:fs";
 import {
   buildSubagentToolAllowlist,
   discoverAgentDefinitions,
@@ -40,7 +40,6 @@ import {
   spawnRenderers,
 } from "./render.ts";
 import {
-  getSessionId,
   readNameRegistry,
   pendingQuestions,
   removeConsumedFile,
@@ -48,12 +47,10 @@ import {
   readSubagentLoadout,
   registerName,
   registryEntry,
-  seedSubagentSessionFile,
-  summarizeSessionStats,
   writeSubagentLoadout,
-  type SessionStats,
   type SubagentLoadout,
-} from "./session.ts";
+} from "./session-store.ts";
+import { getSessionId, readSessionStats, seedSubagentSessionFile, type SessionStats } from "./pi-session.ts";
 import { clearNativeInputState, codexDetached, isNativeCli, nativeRunReady, nativeSessionId, type NativeCli } from "./native-state.ts";
 import { checkPiIntegration, EXTENSION_FILE, prepareChildLaunch } from "./child-launch.ts";
 import { observeAgy } from "./agy-observer.ts";
@@ -454,11 +451,6 @@ function clearStaleMarkers(sessionFile: string): void {
   clearNativeInputState(sessionFile);
 }
 
-/** A session file's entries, parsed leniently as Pi does; none when it cannot be read. */
-function readSession(sessionFile: string): FileEntry[] {
-  try { return parseSessionEntries(readFileSync(sessionFile, "utf8")); } catch { return []; }
-}
-
 export const __test__ = {
   loadAgentDefaults,
   discoverAgentDefinitions,
@@ -771,7 +763,7 @@ async function watchSubagent(
         ? `Subagent error: ${result.errorMessage}`
         : result.exitCode !== 0 ? `Sub-agent exited with code ${result.exitCode}` : "Sub-agent exited without output");
 
-    const stats = existsSync(sessionFile) ? summarizeSessionStats(readSession(sessionFile)) : null;
+    const stats = readSessionStats(sessionFile);
     // A stale context (session replaced meanwhile) throws; the gauge then shows tokens only.
     try { if (stats?.provider && stats.model) stats.contextWindow = latestCtx?.modelRegistry.find(stats.provider, stats.model)?.contextWindow; } catch {}
     const subagentSessionId = running.native ? nativeSessionId(sessionFile) : running.claudeSession ?? getSessionId(sessionFile);

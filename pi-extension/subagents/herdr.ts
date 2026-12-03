@@ -13,7 +13,7 @@ import { isAbsolute, join, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { codexPromptHash, codexReceipt, nativeRunReady, nativeSessionId } from "./native-state.ts";
-import { readSubagentLoadout } from "./session.ts";
+import { readSubagentLoadout } from "./session-store.ts";
 
 const execFileAsync = promisify(execFile);
 // Bound CLI stalls, not agent execution time. Never retry mutating actions.

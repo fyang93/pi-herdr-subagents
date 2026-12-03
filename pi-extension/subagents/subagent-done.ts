@@ -17,7 +17,8 @@ import { Box, Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
-import { findLastAssistantMessage, pendingInboxMessages, publishQuestion, removeConsumedFile } from "./session.ts";
+import { findLastAssistantMessage } from "./pi-session.ts";
+import { pendingInboxMessages, publishQuestion, readInboxMessage, removeConsumedFile } from "./session-store.ts";
 
 /**
  * Number of child subagents this session itself still has in flight.
@@ -181,16 +182,14 @@ export default function (pi: ExtensionAPI) {
       if (state.exitAfterInbox) exitIfDone(ctx);
       return;
     }
-    let message: unknown;
-    try { message = JSON.parse(readFileSync(file, "utf8"))?.message; }
+    let message: string | null | undefined;
+    try { message = readInboxMessage(file); }
     catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
-      if (!(error instanceof SyntaxError)) {
-        console.warn(`Could not read subagent inbox file ${file}: ${error}`);
-        return;
-      }
+      console.warn(`Could not read subagent inbox file ${file}: ${error}`);
+      return;
     }
-    if (typeof message !== "string") {
+    if (message === undefined) return; // removed after listing
+    if (message === null) {
       removeConsumedFile(file, cleanup);
       processInbox(ctx);
       return;

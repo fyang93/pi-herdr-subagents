@@ -5,7 +5,7 @@ import { createServer } from "node:http";
 import { isAbsolute, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
-import { readSubagentLoadout } from "./session.ts";
+import { readSubagentLoadout } from "./session-store.ts";
 import { codexPromptHash, isNativeSessionId, recordCodexDetach, recordCodexReceipt, recordNativeSession } from "./native-state.ts";
 import { writeAtomicFile } from "./sidecar-file.ts";
 

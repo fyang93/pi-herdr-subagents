@@ -8,14 +8,14 @@ Baseline: `40a960d`, branch `architecture/convergence` in a separate worktree. R
 | --- | --- |
 | ADR-001: child launch planner | Both spawn and resume migrated; removed parallel CLI/identity/integration assembly in the entry. Tests exercise the real argument builders directly. `npm test` (211), private Herdr E2E, and worktree-copy regression pass. Independent review: no actionable regressions. |
 | ADR-002: parent notice delivery | All result, question and status notices use one event-driven owner; obsolete entry flags/sets removed. `npm test` (211), real Pi runtime with simulated model (26). Independent review: no actionable regressions. |
-| ADR-003: native sidecar protocol | Native writers and readers share IDs, run tokens and receipt format; removed the type-only session/launch cycle and the Herdr import of the relay executable. Private Herdr E2E passes. Review raised symlink mode inheritance in the shared writer; regular-file-only mode preservation now has a regression test. Readiness and agy checkpoints intentionally survive cleanup. |
+| ADR-003: native sidecar protocol | Native writers and readers share IDs, run tokens and receipt format; removed the type-only session/launch cycle and the Herdr import of the relay executable. Private Herdr E2E passes. Review raised symlink mode inheritance in the shared writer; regular-file-only mode preservation now has a regression test. Readiness and agy checkpoints intentionally survive cleanup. `npm test`: 213 pass. |
+| ADR-004: persistence boundary | Moved Pi JSONL and display reads out of the durable store; migrated all callers and shared mailbox text/file parsing while keeping error policy. `npm test` (213), Pi runtime (26). Independent review highlighted the historical best-effort transcript I/O behavior; intentionally retained and documented. |
 
 ## Optimization pool
 
 | Priority | Issue and disposition | Guard / limit |
 | --- | --- | --- |
 | High | Enforce dependency rules in CI. | Check local imports including type-only edges; prevent infrastructure from importing extension entry points. |
-| Medium | Untangle persistence protocols (Pi transcript vs file primitives). | Preserve strict registry vs lenient telemetry/malformed message semantics; do not generalize all JSON readers. |
 | Medium | Reduce direct entry-module test state mutation and reassess queued notices on transmit failures. | Need explicit stale-session vs live-delivery failure semantics; add fault injection before behavior change. |
 | Decision needed | `closeSurface` accepts an expected session but does not pass it to the Herdr close command; current watcher validates identity during observations and cancellation. | Herdr 0.9.5 `pane close --help` only takes `<pane_id>`. A separate status probe cannot make compare-and-close atomic. A stronger guarantee requires a backend API or an agreed shutdown/preservation policy. |
 | Defer | Broad Pi/Herdr API upgrades, file format migrations, stricter launch permissions and native UX changes. | Product decisions; outside behavior-preserving convergence. Real Codex/agy/Claude checks need installed/configured clients and may cost tokens. |

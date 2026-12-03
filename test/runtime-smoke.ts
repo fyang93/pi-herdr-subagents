@@ -8,7 +8,7 @@ import { cpSync, existsSync, mkdtempSync, mkdirSync, writeFileSync, readFileSync
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { pendingQuestions, pendingInboxMessages, publishInboxMessage } from "../pi-extension/subagents/session.ts";
+import { pendingQuestions, pendingInboxMessages, publishInboxMessage } from "../pi-extension/subagents/session-store.ts";
 
 const root = mkdtempSync(join(tmpdir(), "pi-runtime-smoke-"));
 const doneExtension = resolve("pi-extension/subagents/subagent-done.ts");

@@ -5,7 +5,7 @@ import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { ensurePiIntegration, piIntegrationPath, type AgentLaunch } from "./herdr.ts";
 import { nativeLaunch } from "./native-cli.ts";
-import type { SubagentLoadout } from "./session.ts";
+import type { SubagentLoadout } from "./session-store.ts";
 
 export const EXTENSION_FILE = fileURLToPath(new URL("./index.ts", import.meta.url));
 const DIR = dirname(EXTENSION_FILE);

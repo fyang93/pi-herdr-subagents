@@ -14,8 +14,8 @@ import { initTheme, parseSessionEntries } from "@earendil-works/pi-coding-agent"
 import { setTimeout as delay } from "node:timers/promises";
 import * as subagentsModule from "../pi-extension/subagents/index.ts";
 
+import { getSessionId, findLastAssistantMessage, seedSubagentSessionFile, summarizeSessionStats, currentTool } from "../pi-extension/subagents/pi-session.ts";
 import {
-  getSessionId,
   readNameRegistry,
   readSubagentLoadout,
   registerName,
@@ -28,11 +28,7 @@ import {
   pendingInboxMessages,
   publishInboxMessage,
   publishQuestion,
-  findLastAssistantMessage,
-  seedSubagentSessionFile,
-  summarizeSessionStats,
-  currentTool,
-} from "../pi-extension/subagents/session.ts";
+} from "../pi-extension/subagents/session-store.ts";
 
 import {
   findLatestAssistantError as findError,
@@ -208,7 +204,7 @@ const TOOL_RESULT = {
 
 // --- Tests ---
 
-describe("session.ts", () => {
+describe("Pi transcripts and session sidecars", () => {
   let dir: string;
 
   before(() => {

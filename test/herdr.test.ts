@@ -8,7 +8,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, wr
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { codexPromptHash } from "../pi-extension/subagents/native-state.ts";
-import { writeSubagentLoadout } from "../pi-extension/subagents/session.ts";
+import { writeSubagentLoadout } from "../pi-extension/subagents/session-store.ts";
 
 // A fake herdr CLI: logs argv (calls separated by RS, args by NUL), answers from files in its dir.
 const dir = mkdtempSync(join(tmpdir(), "herdr-test-"));

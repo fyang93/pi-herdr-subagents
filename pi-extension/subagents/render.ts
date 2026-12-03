@@ -2,7 +2,7 @@
 import { type ExtensionAPI, type Theme, type ToolRenderers } from "@earendil-works/pi-coding-agent";
 import { Box, Text, TruncatedText, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { NO_AGENTS } from "./agents.ts";
-import { currentTool, type SessionStats } from "./session.ts";
+import { currentTool, type SessionStats } from "./pi-session.ts";
 
 export function formatElapsed(seconds: number): string {
   if (seconds < 60) return `${seconds}s`;

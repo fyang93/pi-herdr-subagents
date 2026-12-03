@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { nativeLaunch } from "../pi-extension/subagents/native-cli.ts";
 import { observeAgy } from "../pi-extension/subagents/agy-observer.ts";
-import { readSubagentLoadout, writeSubagentLoadout } from "../pi-extension/subagents/session.ts";
+import { readSubagentLoadout, writeSubagentLoadout } from "../pi-extension/subagents/session-store.ts";
 import {
   clearNativeInputState, codexDetached, codexPromptHash, codexReceipt,
   nativeRunReady, nativeSessionId, recordCodexDetach, recordCodexReceipt, recordNativeSession, type NativeCli,
