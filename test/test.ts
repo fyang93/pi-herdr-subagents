@@ -1,3 +1,4 @@
+import { applyLoadoutToArgs } from "../pi-extension/subagents/child-launch.ts";
 import "./isolate.ts";
 import { describe, it, before, after } from "node:test";
 import assert from "node:assert/strict";
@@ -805,7 +806,7 @@ describe("subagent discovery", () => {
       const parts: string[] = [];
       const sessionFile = join(d, "worker.jsonl");
       const identity = "You are a worker.\n\n## Rules\n- Stay on task.";
-      testApi.applyLoadoutToArgs(parts, {
+      applyLoadoutToArgs(parts, {
         agent: "worker",
         toolAllowlist: "read,write",
         systemPromptMode: "append",
@@ -835,7 +836,7 @@ describe("subagent discovery", () => {
       mkdirSync(agentDir);
       const appended = () => {
         const parts: string[] = [];
-        testApi.applyLoadoutToArgs(parts, { agent: null, toolAllowlist: null, systemPromptMode: "append",
+        applyLoadoutToArgs(parts, { agent: null, toolAllowlist: null, systemPromptMode: "append",
           identity: "ID", spawnable: null, cwd: role, agentDir }, join(d, "s.jsonl"));
         return parts.flatMap((part, i) => (parts[i - 1] === "--append-system-prompt" ? [part] : []));
       };
@@ -851,7 +852,7 @@ describe("subagent discovery", () => {
 
   it("applyLoadoutToArgs omits restriction flags when the loadout was unrestricted", () => {
     const parts: string[] = [];
-    testApi.applyLoadoutToArgs(parts, {
+    applyLoadoutToArgs(parts, {
       agent: null, toolAllowlist: null, systemPromptMode: null,
       identity: null, spawnable: null, cwd: null, agentDir: null,
     }, "/nonexistent/s.jsonl");
@@ -2602,7 +2603,7 @@ describe("adopted profile and lifecycle designs", () => {
         assert.equal(launches[0].env.PI_SUBAGENT_SKILLS, "first", "configured skills remain enabled");
         const loadout = readSubagentLoadout(result.details.sessionFile)!;
         const resumed: string[] = [];
-        testApi.applyLoadoutToArgs(resumed, loadout, result.details.sessionFile);
+        applyLoadoutToArgs(resumed, loadout, result.details.sessionFile);
         assert.ok(!resumed.some(flag => flag.startsWith("--no-")));
         assert.ok(!resumed.includes("--model") && !resumed.includes("--thinking"));
         assert.equal(testApi.uniqueRunningName("a".repeat(64), new Set(["a".repeat(64)])), "a".repeat(62) + "-2");
@@ -2632,7 +2633,7 @@ describe("adopted profile and lifecycle designs", () => {
       registerName(artifact, "child", { sessionFile: session });
       publishQuestion(session, "private question");
       const inbox = publishInboxMessage(session, "private message");
-      testApi.applyLoadoutToArgs([], { identity: "private identity", systemPromptMode: "append" }, session);
+      applyLoadoutToArgs([], { identity: "private identity", systemPromptMode: "append" }, session);
       for (const file of [session, loadoutSidecarPath(session), nameRegistryPath(artifact), inbox, pendingQuestions(session).files[0], session + ".identity.md"]) {
         assert.equal(statSync(file).mode & 0o777, 0o600, file);
       }

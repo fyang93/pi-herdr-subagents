@@ -1,4 +1,5 @@
 // Real Pi 1.5.0 CLI runtime smoke tests; all model traffic is localhost-only.
+import { applyLoadoutToArgs, subagentEnv } from "../pi-extension/subagents/child-launch.ts";
 import { test, after } from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
@@ -94,7 +95,7 @@ test("Pi modifier loadout retains defaults, adds codemode and excludes bash; all
   const testApi = (await import("../pi-extension/subagents/index.ts")).__test__;
   const allow = testApi.buildSubagentToolAllowlist("+codemode,-bash");
   const childArgs: string[] = [];
-  testApi.applyLoadoutToArgs(childArgs, { toolAllowlist: allow }, join(root, "modifier.jsonl"));
+  applyLoadoutToArgs(childArgs, { toolAllowlist: allow }, join(root, "modifier.jsonl"));
   const h = start({ toolArgs: childArgs });
   await h.command("get_state"); prompt(h); await h.exited();
   assert.deepEqual(h.tools().sort(), ["ask_question", "codemode", "edit", "read", "write"].sort());
@@ -108,7 +109,7 @@ test("resume replays the loadout snapshot; a bare resume would drop the identity
   const loadout = { agent: "scout", toolAllowlist: testApi.buildSubagentToolAllowlist("read"),
     systemPromptMode: "append" as const, identity, spawnable: null, cwd: null, agentDir: null };
   const launchArgs: string[] = [];
-  testApi.applyLoadoutToArgs(launchArgs, loadout, join(root, "append-identity.jsonl"));
+  applyLoadoutToArgs(launchArgs, loadout, join(root, "append-identity.jsonl"));
   const first = start({ toolArgs: launchArgs });
   await first.command("get_state"); prompt(first); await first.exited();
   const session = first.session;
@@ -118,7 +119,7 @@ test("resume replays the loadout snapshot; a bare resume would drop the identity
   assert.deepEqual(lastTools(), ["ask_question", "read"]);
 
   const resumeArgs: string[] = [];
-  testApi.applyLoadoutToArgs(resumeArgs, loadout, join(root, "append-identity.jsonl"));
+  applyLoadoutToArgs(resumeArgs, loadout, join(root, "append-identity.jsonl"));
   const resumed = start({ session, toolArgs: resumeArgs });
   await resumed.command("get_state"); prompt(resumed, "CONTINUE"); await resumed.exited();
   assert.match(lastRequest(), /IDENTITY_MARKER/, "replayed resume keeps the identity");
@@ -139,7 +140,7 @@ test("resume keeps a replace-mode identity and the session's later model/thinkin
     identity: "REPLACE_MARKER: you are a read-only scout.",
   };
   const launchArgs: string[] = [];
-  testApi.applyLoadoutToArgs(launchArgs, loadout, join(root, "replace-identity.jsonl"));
+  applyLoadoutToArgs(launchArgs, loadout, join(root, "replace-identity.jsonl"));
   const first = start({ model: "simulation/sim-model", toolArgs: launchArgs });
   await first.command("get_state");
   // The subagent switches model and thinking mid-session; resume must not undo it.
@@ -152,7 +153,7 @@ test("resume keeps a replace-mode identity and the session's later model/thinkin
   assert.doesNotMatch(lastRequest(), defaultPreamble);
 
   const resumeArgs: string[] = [];
-  testApi.applyLoadoutToArgs(resumeArgs, loadout, join(root, "replace-identity.jsonl"));
+  applyLoadoutToArgs(resumeArgs, loadout, join(root, "replace-identity.jsonl"));
   assert.equal(resumeArgs.includes("--model"), false);
   const resumed = start({ session: first.session, model: null, toolArgs: resumeArgs });
   const state = (await resumed.command("get_state")).data;
@@ -165,9 +166,8 @@ test("resume keeps a replace-mode identity and the session's later model/thinkin
 });
 
 test("an append-mode identity reaches every request, also of a run a subagent's result starts", async () => {
-  const testApi = (await import("../pi-extension/subagents/index.ts")).__test__;
   const identityArgs: string[] = [];
-  testApi.applyLoadoutToArgs(identityArgs, { systemPromptMode: "append", identity: "IDENTITY_MARKER: you are a worker.\n\nKeep going." }, join(root, "worker-identity.jsonl"));
+  applyLoadoutToArgs(identityArgs, { systemPromptMode: "append", identity: "IDENTITY_MARKER: you are a worker.\n\nKeep going." }, join(root, "worker-identity.jsonl"));
   // Stands in for a delegated child: keeps the worker open, then its result starts another run.
   const child = join(root, "child-result.ts");
   writeFileSync(child, `export default (pi:any)=>{let pending=true;(globalThis as any)[Symbol.for("pi-subagents/running-children-count")]=()=>pending?1:0;
@@ -244,13 +244,13 @@ test("a spawning child whose folder installs its own copy of this package loads 
   const loadout = { toolAllowlist: testApi.buildSubagentToolAllowlist("read", { grantSpawning: true }), spawnable: ["scout"] };
   const sessionFile = join(root, "worktree-child.jsonl");
   const launchArgs: string[] = [];
-  testApi.applyLoadoutToArgs(launchArgs, loadout, sessionFile);
+  applyLoadoutToArgs(launchArgs, loadout, sessionFile);
   assert.ok(launchArgs.includes(resolve("pi-extension/subagents/index.ts")), "the parent's copy keeps delegation independent of the child's folder");
-  const env = testApi.subagentEnv(loadout as any, { name: "worker", sessionFile, autoExit: true });
+  const env = subagentEnv(loadout as any, { name: "worker", sessionFile, autoExit: true });
   await delegatingChild(launchArgs, { PI_SUBAGENT_EXTENSION: env.PI_SUBAGENT_EXTENSION, PI_SUBAGENT_ALLOWED: env.PI_SUBAGENT_ALLOWED });
   // Resume rebuilds the same arguments and environment from the saved loadout.
   const resumeArgs: string[] = [];
-  testApi.applyLoadoutToArgs(resumeArgs, loadout, sessionFile);
+  applyLoadoutToArgs(resumeArgs, loadout, sessionFile);
   assert.deepEqual(resumeArgs, launchArgs);
 });
 
@@ -295,6 +295,8 @@ test("an inert worktree copy preserves the active controller and keeps a worker 
   // Only external child execution is stubbed; tracking and result delivery are real.
   const source = readFileSync(extension, "utf8").replace("export default function subagentsExtension", "function subagentsExtension");
   writeFileSync(extension, source + `
+    import { writeFileSync as writeFixture } from "node:fs";
+    import { join as fixturePath } from "node:path";
     const key=Symbol.for("pi-subagents/poll-abort-controller");
     const countKey=Symbol.for("pi-subagents/running-children-count");
     const controller=(globalThis as any)[key];
@@ -318,10 +320,10 @@ test("an inert worktree copy preserves the active controller and keeps a worker 
       pi.registerCommand("release-child",{description:"Release the simulated child",handler:async()=>{setTimeout(release,20);}});
       pi.on("session_start",(_event:any,ctx:any)=>{
         const child={id:"nested",name:"nested",task:"t",surface:"fake:p1",herdrName:"nested",
-          startTime:Date.now(),sessionFile:join(ctx.cwd,"nested.jsonl"),interactive:false};
+          startTime:Date.now(),sessionFile:fixturePath(ctx.cwd,"nested.jsonl"),interactive:false};
         __test__.runningSubagents.set(child.id,child);
         __test__.watchAndDeliver(child);
-        writeFileSync(join(ctx.cwd,"globals.json"),JSON.stringify({
+        writeFixture(fixturePath(ctx.cwd,"globals.json"),JSON.stringify({
           sameController:(globalThis as any)[key]===controller,
           previousAborted:controller.signal.aborted,
           sameCount:(globalThis as any)[countKey]===count,
@@ -358,7 +360,7 @@ test("a spawning child in the parent's own folder loads the one installed copy",
   const own = resolve("pi-extension/subagents/index.ts");
   const loadout = { toolAllowlist: testApi.buildSubagentToolAllowlist("read", { grantSpawning: true }), spawnable: ["scout"] };
   const launchArgs: string[] = [];
-  testApi.applyLoadoutToArgs(launchArgs, loadout, join(root, "same-folder.jsonl"));
+  applyLoadoutToArgs(launchArgs, loadout, join(root, "same-folder.jsonl"));
   const env: Record<string, string> = { PI_SUBAGENT_ALLOWED: "scout" };
   // The parent loaded the copy installed in this folder, so it passes that same file.
   await delegatingChild(launchArgs, env, (dir) => {
@@ -378,9 +380,9 @@ test("a child without delegation loads its folder's copy alone", async () => {
   const loadout = { toolAllowlist: testApi.buildSubagentToolAllowlist("read"), spawnable: null };
   const sessionFile = join(root, "no-delegation.jsonl");
   const launchArgs: string[] = [];
-  testApi.applyLoadoutToArgs(launchArgs, loadout, sessionFile);
+  applyLoadoutToArgs(launchArgs, loadout, sessionFile);
   assert.equal(launchArgs.includes("-e"), false);
-  const env = testApi.subagentEnv(loadout as any, { name: "scout", sessionFile, autoExit: true });
+  const env = subagentEnv(loadout as any, { name: "scout", sessionFile, autoExit: true });
   assert.equal(env.PI_SUBAGENT_EXTENSION, "");
   const h = start({ toolArgs: launchArgs, env: { PI_SUBAGENT_EXTENSION: env.PI_SUBAGENT_EXTENSION }, configure: installedCopy });
   await h.command("get_state"); prompt(h); await h.exited();
@@ -408,7 +410,7 @@ test("YAML quoted/list tools become a real CLI loadout", async () => {
     }
     assert.deepEqual(definition.tools, expectedDefinition);
     const childArgs: string[] = [];
-    testApi.applyLoadoutToArgs(childArgs, { toolAllowlist: testApi.buildSubagentToolAllowlist(definition.tools) }, join(root, "yaml.jsonl"));
+    applyLoadoutToArgs(childArgs, { toolAllowlist: testApi.buildSubagentToolAllowlist(definition.tools) }, join(root, "yaml.jsonl"));
     const h = start({ toolArgs: childArgs }); await h.command("get_state"); prompt(h); await h.exited();
     // Provider declarations prove plain read is a true allowlist, not merely a helper string assertion.
     assert.deepEqual(h.tools().sort(), [...expectedTools].sort());
@@ -602,7 +604,7 @@ test("final provider error writes error sidecar after retry exhaustion", async (
 test("real PTY modifier loadout exits naturally after settled task", async () => {
   const testApi = (await import("../pi-extension/subagents/index.ts")).__test__;
   const args: string[] = [];
-  testApi.applyLoadoutToArgs(args, { toolAllowlist: testApi.buildSubagentToolAllowlist("+codemode,-bash") }, join(root, "pty.jsonl"));
+  applyLoadoutToArgs(args, { toolAllowlist: testApi.buildSubagentToolAllowlist("+codemode,-bash") }, join(root, "pty.jsonl"));
   const h = start({ terminal: true, initialTask: "PTY_TASK", toolArgs: args }); await h.exited();
   assert.equal(requests.length, 1); assert.equal(lastAssistant(h).stopReason, "stop"); assert.deepEqual(h.sidecar(".exit"), { type: "done", summary: "SIMULATED_OK" });
 });

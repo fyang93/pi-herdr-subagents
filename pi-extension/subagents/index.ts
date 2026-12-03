@@ -1,11 +1,10 @@
 import type { ExtensionAPI, ExtensionContext, FileEntry } from "@earendil-works/pi-coding-agent";
 import { getAgentDir, parseSessionEntries } from "@earendil-works/pi-coding-agent";
 import { Type, type Static } from "typebox";
-import { basename, dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { join, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
-import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import {
   buildSubagentToolAllowlist,
   discoverAgentDefinitions,
@@ -18,8 +17,6 @@ import {
 import {
   isHerdrAvailable,
   herdrSetupHint,
-  ensurePiIntegration,
-  piIntegrationPath,
   startAgent,
   promptAgent,
   promptCodexAgent,
@@ -57,12 +54,10 @@ import {
   type SessionStats,
   type SubagentLoadout,
 } from "./session.ts";
-import { nativeLaunch, nativeSessionId, type NativeCli } from "./native-cli.ts";
+import { nativeSessionId, type NativeCli } from "./native-cli.ts";
+import { checkPiIntegration, EXTENSION_FILE, prepareChildLaunch } from "./child-launch.ts";
 import { observeAgy } from "./agy-observer.ts";
 
-/** This file, and its directory `pi-extension/subagents`. https://github.com/nodejs/node/issues/37845 */
-const EXTENSION_FILE = fileURLToPath(import.meta.url);
-const SUBAGENTS_DIR = dirname(EXTENSION_FILE);
 // Decide before any process-global writes: a skipped worktree copy must not replace the
 // active copy's abort controller or child counter merely by being imported.
 const INERT_COPY = anotherCopyLoaded();
@@ -314,54 +309,6 @@ function refreshWidget(): void {
   }, { placement: "aboveEditor" });
 }
 
-/** The APPEND_SYSTEM.md Pi itself would load in `cwd`, which children trust: the project's, else the global one. */
-function discoveredAppendFile(cwd: string, agentDir: string): string | undefined {
-  const project = join(cwd, ".pi", "APPEND_SYSTEM.md");
-  if (existsSync(project)) return project;
-  const global = join(agentDir, "APPEND_SYSTEM.md");
-  return existsSync(global) ? global : undefined;
-}
-
-/**
- * Apply a loadout snapshot to pi arguments: folder trust, identity, optional tool allowlist and the
- * delegation helper. Extensions are discovered normally.
- *
- * Shared by the initial `launchSubagent` and the `subagent_message` resume path.
- * Native resume rebuilds the system prompt from the current flags, so resume must replay
- * them; replaying the tools too keeps the saved selection authoritative. Model and thinking
- * are the launch's alone: the session keeps them, including a later switch.
- * Env vars and cwd are the caller's responsibility.
- */
-function applyLoadoutToArgs(
-  args: string[],
-  loadout: Partial<SubagentLoadout>,
-  sessionFile: string,
-): void {
-  // Choosing a child's folder is the user's call: trust it, so no trust dialog stalls the start.
-  args.push("--approve");
-  if (loadout.identity && loadout.systemPromptMode) {
-    // Passed as a file: herdr refuses agent arguments with line breaks. One per session, rewritten on resume.
-    const identityFile = `${sessionFile}.identity.md`;
-    writeFileSync(identityFile, loadout.identity, { encoding: "utf8", mode: 0o600 });
-    if (loadout.systemPromptMode === "replace") {
-      args.push("--system-prompt", identityFile);
-    } else {
-      // --append-system-prompt replaces Pi's APPEND_SYSTEM.md discovery, so pass that file along.
-      const discovered = loadout.cwd && loadout.agentDir ? discoveredAppendFile(loadout.cwd, loadout.agentDir) : undefined;
-      if (discovered) args.push("--append-system-prompt", discovered);
-      args.push("--append-system-prompt", identityFile);
-    }
-  }
-
-  if (loadout.toolAllowlist) {
-    args.push("--tools", loadout.toolAllowlist);
-  }
-
-  if (loadout.spawnable?.length) {
-    args.push("-e", EXTENSION_FILE);
-  }
-}
-
 /** Whether two paths name the same file, as Pi compares extension paths: after resolving symlinks. */
 function sameFile(a: string, b: string): boolean {
   const real = (path: string) => { try { return realpathSync(path); } catch { return resolve(path); } };
@@ -376,44 +323,6 @@ function sameFile(a: string, b: string): boolean {
 function anotherCopyLoaded(argv = process.argv, explicit = process.env.PI_SUBAGENT_EXTENSION): boolean {
   if (!explicit || sameFile(explicit, EXTENSION_FILE)) return false;
   return argv.some((arg, i) => (arg === "-e" || arg === "--extension") && i + 1 < argv.length && sameFile(argv[i + 1], explicit));
-}
-
-const shellQuote = (value: string) => `'${value.replace(/'/g, `'\\''`)}'`;
-
-/**
- * Claude Code arguments for a Claude subagent's launch or resume: its session, model and
- * identity, and the hooks that write its `.exit` marker (see claude-hook.ts).
- */
-function claudeArgs(loadout: SubagentLoadout, sessionFile: string, opts: { autoExit: boolean; resume: boolean }): string[] {
-  const { session, model, thinking } = loadout.claude!;
-  const args = [opts.resume ? "--resume" : "--session-id", session, "--dangerously-skip-permissions"];
-  if (model) args.push("--model", model);
-  if (thinking && ["low", "medium", "high", "xhigh", "max"].includes(thinking)) args.push("--effort", thinking);
-  if (loadout.identity && loadout.systemPromptMode) {
-    // Passed as a file: herdr refuses agent arguments with line breaks.
-    const identityFile = `${sessionFile}.identity.md`;
-    writeFileSync(identityFile, loadout.identity, { encoding: "utf8", mode: 0o600 });
-    args.push(loadout.systemPromptMode === "replace" ? "--system-prompt-file" : "--append-system-prompt-file", identityFile);
-  }
-  const hook = (...hookArgs: string[]) => [{ hooks: [{
-    type: "command",
-    command: [process.execPath, join(SUBAGENTS_DIR, "claude-hook.ts"), ...hookArgs, sessionFile].map(shellQuote).join(" "),
-  }] }];
-  const hooks = opts.autoExit
-    ? { Stop: hook("stop", "auto") }
-    : { Stop: hook("stop", "keep"), SessionEnd: hook("end", "keep") };
-  args.push("--settings", JSON.stringify({ hooks }));
-  return args;
-}
-
-/** Load herdr's Pi integration explicitly so session ownership can be recovered. */
-async function integrationArgs(agentDir: string): Promise<string[]> {
-  await integrationReady;
-  if (!piIntegrationPath()) await ensurePiIntegration().catch(() => false);
-  const integration = piIntegrationPath();
-  if (!integration) throw new Error("herdr's pi integration is not installed, and subagents need it to report their sessions. Run `herdr integration install pi`.");
-  const own = join(agentDir, "extensions", basename(integration));
-  return ["-e", existsSync(own) ? own : integration];
 }
 
 function isValidRunName(name: string): boolean {
@@ -571,8 +480,6 @@ export const __test__ = {
   discoverAgentDefinitions,
   resolveModelEnv,
   buildSubagentToolAllowlist,
-  applyLoadoutToArgs,
-  subagentEnv,
   uniqueRunningName,
   startingSessions,
   launchDeps,
@@ -682,23 +589,9 @@ async function launchSubagent(
       ...(native ? { native: { kind: native, model: effectiveModel ?? null, thinking: thinking ?? null, run: randomUUID(), autoExit: !!def.autoExit } } : {}),
     };
     writeSubagentLoadout(subagentSessionFile, loadout);
-    let launch: AgentLaunch;
-    if (loadout.native) {
-      launch = { name: params.name, cwd, ...nativeLaunch(loadout.native, subagentSessionFile) };
-    } else if (claude) {
-      launch = { name: params.name, kind: "claude", args: claudeArgs(loadout, subagentSessionFile, { autoExit: !!def.autoExit, resume: false }), env: {}, cwd };
-    } else {
-      const args = ["--session", subagentSessionFile, "-e", join(SUBAGENTS_DIR, "subagent-done.ts")];
-      // Only the first launch picks them: the session keeps them, including a later switch.
-      if (effectiveModel) args.push("--model", effectiveModel);
-      if (thinking) args.push("--thinking", thinking);
-      applyLoadoutToArgs(args, loadout, subagentSessionFile);
-      args.push(...await integrationArgs(agentDir));
-      const env = subagentEnv(loadout, { name: params.name, sessionFile: subagentSessionFile, autoExit: !!def.autoExit });
-      // The child's helper loads them all with the task: one run, none started on a skill alone.
-      if (def.skills) env.PI_SUBAGENT_SKILLS = def.skills;
-      launch = { name: params.name, kind: "pi", args, env, cwd };
-    }
+    const launch = await prepareChildLaunch(params.name, subagentSessionFile, cwd, loadout, {
+      kind: "spawn", autoExit: !!def.autoExit, model: effectiveModel, thinking, skills: def.skills,
+    });
     clearStaleMarkers(subagentSessionFile);
     started = await startTracked(launch, fullTask, opts.signal);
   } finally {
@@ -722,9 +615,6 @@ async function launchSubagent(
   runningSubagents.set(id, running);
   return running;
 }
-
-/** Settles once herdr's Pi integration has been checked or installed. */
-let integrationReady: Promise<unknown> = Promise.resolve();
 
 /** Subagents whose pane could not be closed, so they may still be working unsupervised. */
 const leftOpen: string[] = [];
@@ -777,22 +667,6 @@ function startTracked(launch: AgentLaunch, message: string, cancel?: AbortSignal
     }
     return { ...started, codexPending: undefined };
   })());
-}
-
-/** Identity, config dir and spawn allowlist a subagent pi process sees (launch and resume). */
-function subagentEnv(loadout: SubagentLoadout, opts: { name: string; sessionFile: string; autoExit: boolean }): Record<string, string> {
-  const env: Record<string, string> = {
-    PI_SUBAGENT_ALLOWED: loadout.spawnable?.join(",") ?? "",
-    // The copy of this extension a spawning child loads with `-e`, see applyLoadoutToArgs.
-    PI_SUBAGENT_EXTENSION: loadout.spawnable?.length ? EXTENSION_FILE : "",
-    PI_SUBAGENT_NAME: opts.name,
-    PI_SUBAGENT_SESSION: opts.sessionFile,
-  };
-  const agentDir = loadout.agentDir ?? process.env.PI_CODING_AGENT_DIR;
-  if (agentDir) env.PI_CODING_AGENT_DIR = agentDir;
-  if (loadout.agent) env.PI_SUBAGENT_AGENT = loadout.agent;
-  if (opts.autoExit) env.PI_SUBAGENT_AUTO_EXIT = "1";
-  return env;
 }
 
 /**
@@ -1012,10 +886,10 @@ export default function subagentsExtension(pi: ExtensionAPI) {
   pi.on("session_start", (event, ctx) => {
     latestCtx = ctx;
     if (isHerdrAvailable()) {
-      integrationReady = ensurePiIntegration().then(
+      checkPiIntegration(
         (installed) => installed && ctx.ui.notify("Installed herdr's pi integration; restart this pi session so its session identity is reported.", "info"),
         () => ctx.ui.notify("Could not check/install herdr's pi integration; run `herdr integration install pi` and restart pi sessions.", "warning"),
-      ).catch(() => {});
+      );
     }
     // pi runs multiple sessions in one process. A prior session's shutdown
     // aborts the shared module poll-abort controller; install a fresh one so
@@ -1329,18 +1203,8 @@ export default function subagentsExtension(pi: ExtensionAPI) {
             if (steeredLive) return steeredLive;
             const cwd = loadout.cwd ?? ctx.cwd;
             const resumedLoadout = { ...loadout, interactive: false };
-            let launch: AgentLaunch;
-            if (loadout.native) {
-              resumedLoadout.native = { ...loadout.native, run: randomUUID(), autoExit: true };
-              launch = { name, cwd, ...nativeLaunch(resumedLoadout.native, sessionPath, nativeSession) };
-            } else if (claudeSession) {
-              launch = { name, kind: "claude", args: claudeArgs(loadout, sessionPath, { autoExit: true, resume: true }), env: {}, cwd };
-            } else {
-              const args = ["--session", sessionPath, "-e", join(SUBAGENTS_DIR, "subagent-done.ts")];
-              applyLoadoutToArgs(args, loadout, sessionPath);
-              args.push(...await integrationArgs(loadout.agentDir ?? getAgentDir()));
-              launch = { name, kind: "pi", args, env: subagentEnv(loadout, { name, sessionFile: sessionPath, autoExit: true }), cwd };
-            }
+            if (loadout.native) resumedLoadout.native = { ...loadout.native, run: randomUUID(), autoExit: true };
+            const launch = await prepareChildLaunch(name, sessionPath, cwd, resumedLoadout, { kind: "resume", nativeSession });
             deliverySignal.throwIfAborted();
             // This run is autonomous: a parent that restarts and takes it back must see that.
             writeSubagentLoadout(sessionPath, resumedLoadout);
