@@ -57,6 +57,7 @@ import {
 import { nativeSessionId, type NativeCli } from "./native-cli.ts";
 import { checkPiIntegration, EXTENSION_FILE, prepareChildLaunch } from "./child-launch.ts";
 import { observeAgy } from "./agy-observer.ts";
+import { createNoticeDelivery } from "./notice-delivery.ts";
 
 // Decide before any process-global writes: a skipped worktree copy must not replace the
 // active copy's abort controller or child counter merely by being imported.
@@ -121,20 +122,20 @@ function getArtifactDir(sessionDir: string, sessionId: string): string {
 
 /** Watch a running subagent in the background and steer its result into the parent. */
 function watchAndDeliver(running: RunningSubagent): void {
-  const pi = latestPi;
-  if (!pi) return;
+  const send = notices.captureSender();
+  if (!send) return;
   const { signal } = running.abortController = new AbortController();
   const lifecycle = getModuleAbortSignal();
   // Shutdown must not start a turn on a stale pi.
   const silenced = () => signal.aborted || lifecycle.aborted;
   refreshWidget();
-  unconsumed.add(running.id);
+  notices.expectResult(running.id);
   const watching = running.watching = track(launchDeps.watchSubagent(running, signal));
   // watchSubagent reports its own failures as results; it does not reject.
   void watching
     .then((result) => {
-      if (silenced()) return unconsumed.delete(running.id);
-      sendTracked(pi, running.id, {
+      if (silenced()) return notices.forgetResult(running.id);
+      send(running.id, {
         customType: "subagent_result", content: resolveResultPresentation(result, running.name), display: true,
         details: {
           id: running.id, name: running.name, task: running.task, agent: running.agent, exitCode: result.exitCode,
@@ -147,7 +148,7 @@ function watchAndDeliver(running: RunningSubagent): void {
       });
     })
     // A pi or ctx made stale by a session switch throws; there is no one left to tell.
-    .catch(() => { unconsumed.delete(running.id); })
+    .catch(() => { notices.forgetResult(running.id); })
     .finally(() => { try { refreshWidget(); } catch {} });
 }
 
@@ -262,25 +263,12 @@ const startingSessions = new Set<string>();
 // report back. Expose a live count through a process-global symbol that both
 // modules share. (subagent-done.ts reads it; if absent it assumes zero.)
 const RUNNING_CHILDREN_COUNT_KEY = Symbol.for("pi-subagents/running-children-count");
-// A child counts until this session has taken in its result, not just until its pane closed:
-// the result can arrive as the session settles, and is processed only after that.
-const unconsumed = new Set<string>();
-if (!INERT_COPY) {
-  (globalThis as any)[RUNNING_CHILDREN_COUNT_KEY] = () => new Set([...runningSubagents.keys(), ...unconsumed]).size;
-}
-
-/** Delivery ids of notices handed to Pi during the current run, for it to append when a turn ends. */
-const appended = new Set<string>();
-
-/** Between agent_start and agent_settled. */
-let runActive = false;
-/** From the run's last check for unanswered notices until it settles. */
-let settling = false;
-
-/** Latest ExtensionAPI, used to deliver watcher notifications to the parent. */
-let latestPi: ExtensionAPI | null = null;
-/** Latest UI context, for the running-subagents widget. */
+/** Latest UI context, for the widget and model metadata. */
 let latestCtx: ExtensionContext | null = null;
+const notices = createNoticeDelivery(() => latestCtx);
+if (!INERT_COPY) {
+  (globalThis as any)[RUNNING_CHILDREN_COUNT_KEY] = () => notices.pendingChildren(runningSubagents.keys());
+}
 
 let requestWidgetRender: (() => void) | undefined;
 
@@ -462,9 +450,6 @@ async function messageInOrder<T>(sessionKey: string, signal: AbortSignal, send: 
   return pending;
 }
 
-/** How long notices wait for the run of a prompt being prepared before they are sent regardless. */
-const PREPARE_GRACE = 30_000;
-
 /** Clear the previous run's markers and inbox. */
 function clearStaleMarkers(sessionFile: string): void {
   for (const marker of [".exit", ".exiting", ".paused", ".ask", ".inbox", ".answer", ".codex-input", ".codex-detached"]) rmSync(sessionFile + marker, { recursive: true, force: true });
@@ -485,13 +470,12 @@ export const __test__ = {
   launchDeps,
   steerLive,
   deliverPendingQuestion,
-  notify,
+  notify: notices.notify,
+  resetNotices: notices.reset,
   resolveResultPresentation,
   watchSubagent,
   watchAndDeliver,
   runningSubagents,
-  unconsumed,
-  appended,
   formatElapsed,
   formatTokens,
   formatContextUsage,
@@ -685,56 +669,13 @@ function deliverPendingQuestion(running: RunningSubagent): void {
   const sessionId = getSessionId(running.sessionFile);
   const elapsed = Math.floor((Date.now() - running.startTime) / 1000);
   const replyHint = `\n\nReply with subagent_message({ name: ${JSON.stringify(name)}, message: "…" }) — the same name works whether it is still running or has since exited. It stays open until you reply.`;
-  const delivered = !question || (latestPi !== null && sendTracked(latestPi, `${running.id}:question:${randomUUID()}`, {
+  const delivered = !question || notices.notify({
     customType: "subagent_question",
     content: `Sub-agent "${name}" asks (${formatElapsed(elapsed)}):\n\n${question}${replyHint}`,
     display: true,
     details: { name, agent: running.agent, question, ...(sessionId ? { sessionId } : {}) },
-  }));
+  }, `${running.id}:question:${randomUUID()}`);
   if (delivered) for (const file of files) removeConsumedFile(file, cleanup); // malformed ones too
-}
-
-/** Send a notice into the parent, tagged so its arrival is recognised; false when that pi is stale. */
-function sendTracked(pi: ExtensionAPI, deliveryId: string, message: Parameters<ExtensionAPI["sendMessage"]>[0]): boolean {
-  const tracked = { ...message, details: { ...(message.details as object), deliveryId } };
-  // While a submitted prompt is prepared Pi still reports idle, and a run started now would
-  // make it reject that prompt: hold the notice for the run the prompt starts. Once the run
-  // has passed its last check for unanswered notices, hold it for the run's end.
-  if (preparing || settling) return held.push([deliveryId, tracked]), true;
-  return transmit(pi, deliveryId, tracked);
-}
-
-function transmit(pi: ExtensionAPI, deliveryId: string, tracked: Parameters<ExtensionAPI["sendMessage"]>[0]): boolean {
-  // During a run Pi appends the notice when the turn ends, together with every other one that
-  // arrived meanwhile, so the next model call takes them in at once; user input keeps its own
-  // queue. Otherwise the notice starts a run. A stale ctx throws: treat the parent as idle.
-  let batched = false;
-  try { batched = runActive && !!latestCtx && !latestCtx.isIdle(); } catch {}
-  try {
-    pi.sendMessage(tracked, { triggerTurn: !batched });
-  } catch {
-    return false;
-  }
-  if (batched) appended.add(deliveryId);
-  return true;
-}
-
-/** A notice this extension sent: results, questions and status notices carry a delivery id. */
-const isNotice = (message: any): boolean => message?.role === "custom" && typeof message.details?.deliveryId === "string";
-
-/** Set while a prompt submitted to an idle parent is prepared, until its run starts or a grace period ends. */
-let preparing: ReturnType<typeof setTimeout> | undefined;
-const held: Array<[string, Parameters<ExtensionAPI["sendMessage"]>[0]]> = [];
-
-function releaseHeld(): void {
-  clearTimeout(preparing);
-  preparing = undefined;
-  for (const [id, message] of held.splice(0)) if (latestPi) transmit(latestPi, id, message);
-}
-
-/** Steer a status notice into the parent, kept like a result until it is in; false when its pi is gone or stale. */
-function notify(message: Parameters<ExtensionAPI["sendMessage"]>[0]): boolean {
-  return latestPi !== null && sendTracked(latestPi, randomUUID(), message);
 }
 
 /**
@@ -746,7 +687,7 @@ function reportPaused(running: RunningSubagent): void {
   const cleanup = running.noticeCleanup ??= new Set<string>();
   if (cleanup.has(file)) return void removeConsumedFile(file, cleanup);
   if (!existsSync(file)) return;
-  if (notify({
+  if (notices.notify({
     customType: "subagent_status",
     content: `Sub-agent "${running.name}" had its turn interrupted in herdr pane ${running.surface} and is waiting for input. ` +
       `subagent_message({ name: ${JSON.stringify(running.name)}, message: "…" }) continues it.`,
@@ -764,7 +705,7 @@ function reportBlocked(running: RunningSubagent, status: string | null): void {
   if (!status || status === running.status) return;
   running.status = status;
   if (status !== "blocked" || running.interactive) return;
-  notify({
+  notices.notify({
     customType: "subagent_status",
     content: `Sub-agent "${running.name}" is blocked at a confirmation or question dialog in terminal ${running.surface}. Tell the user, or inspect that terminal in herdr.`,
     display: true,
@@ -882,7 +823,6 @@ export default function subagentsExtension(pi: ExtensionAPI) {
   // this package, say a git worktree with its own project settings, which Pi loads too: Pi
   // dedupes extensions by path only. That copy stays inert, so their tools do not conflict.
   if (INERT_COPY) return;
-  latestPi = pi;
   pi.on("session_start", (event, ctx) => {
     latestCtx = ctx;
     if (isHerdrAvailable()) {
@@ -901,51 +841,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
     }
   });
 
-  // A prompt submitted while idle is prepared before its run starts (extensions' hooks may take a
-  // while); notices wait for that run. If none starts — the input was handled — they go anyway.
-  pi.on("input", (event, ctx) => {
-    if (ctx.isIdle()) {
-      clearTimeout(preparing);
-      preparing = setTimeout(releaseHeld, PREPARE_GRACE);
-      preparing.unref();
-      return;
-    }
-    // Submitted while idle (no streaming behavior), yet a run started while earlier input
-    // handlers prepared it — say a notice's: Pi would reject the prompt. Steer it into that run.
-    if (event.streamingBehavior) return;
-    const content = event.images?.length ? [{ type: "text" as const, text: event.text }, ...event.images] : event.text;
-    pi.sendUserMessage(content, { deliverAs: "steer" });
-    return { action: "handled" as const };
-  });
-  pi.on("agent_start", () => {
-    runActive = true;
-    releaseHeld();
-  });
-  // A notice is taken in when its message starts a run or enters one.
-  pi.on("message_start", (event) => {
-    if (isNotice(event.message)) unconsumed.delete((event.message as any).details.deliveryId);
-  });
-  // Pi appends notices sent during a run as its turns end, and tells extensions of no
-  // message_start for them. Before the run settles, have the model answer any it has not.
-  pi.on("agent_before_settle", (event) => {
-    for (const deliveryId of appended) unconsumed.delete(deliveryId);
-    appended.clear();
-    if (event.context.pendingMessages.some(isNotice) || isNotice(event.context.contextMessages.at(-1))) return { continue: true };
-    settling = true;
-  });
-  // The run continues after all, say for queued user input: notices go into it again.
-  pi.on("turn_start", () => {
-    settling = false;
-    releaseHeld();
-  });
-  // Notices appended to a run the user stopped stay without starting the turn they stopped;
-  // those held since the last check start a run of their own.
-  pi.on("agent_settled", () => {
-    for (const deliveryId of appended) unconsumed.delete(deliveryId);
-    appended.clear();
-    runActive = settling = false;
-    releaseHeld();
-  });
+  notices.attach(pi);
 
   // Clean up on session shutdown
   pi.on("session_shutdown", async (event, ctx) => {
@@ -953,12 +849,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
     for (const agent of runningSubagents.values()) agent.abortController?.abort();
     if (moduleAbort) moduleAbort.abort();
     runningSubagents.clear();
-    unconsumed.clear(); // none will be delivered here
-    appended.clear();
-    runActive = settling = false;
-    clearTimeout(preparing);
-    preparing = undefined;
-    held.length = 0;
+    notices.reset();
     // Let aborted launches and watchers close their panes before pi exits or switches sessions.
     await Promise.allSettled([...inFlight]);
     if (leftOpen.length === 0) return;

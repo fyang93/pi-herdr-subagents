@@ -10,7 +10,8 @@ Arrows point toward dependencies; all paths below are under `pi-extension/subage
 
 | Module | Owns | Direct local dependencies |
 | --- | --- | --- |
-| `index.ts` | Pi parent registration, spawn/resume orchestration, live run and lifecycle coordination | `agents`, `child-launch`, `session`, `render`, `herdr`, `native-cli`, `agy-observer` |
+| `index.ts` | Pi parent registration, spawn/resume orchestration, live run and lifecycle coordination | `agents`, `child-launch`, `session`, `render`, `herdr`, `native-cli`, `agy-observer`, `notice-delivery` |
+| `notice-delivery.ts` | Parent conversation delivery and result receipts, bound to Pi run events | none |
 | `agents.ts` | Discover/parse profiles, resolve model environment, tool selectors and delegation policy | `native-cli` (type) |
 | `child-launch.ts` | One translation of saved configuration into child argv/env for each CLI; Pi integration readiness for launches | `herdr`, `native-cli`, `session` (type) |
 | `herdr.ts` | Herdr subprocess and pane event socket, tab creation, launch/readiness, ownership observations and exit wait | `native-cli`, `codex-bridge`, `session` |
@@ -32,7 +33,7 @@ Flow: profile → resolve and persist loadout + parent-scoped name → launch or
 | Child identity/tools/cwd/config | `<session>.loadout.json`; a snapshot, not a pointer to today's profile. Pi restores model/thinking from its own transcript on resume. External CLIs own their transcripts. |
 | Live starts, runs and supervision | Parent, per extension load/session; starting reservations plus map of running children. Message queues are keyed by resolved transcript path, not by transient run ID or pane. Herdr agent name follows a move; a pane ID alone is not session identity. |
 | Reload and nested auto-exit | Active entry controls process-global abort and child count; an inert installed copy must not mutate either during import (`8b5183c`). Count includes results still waiting for the parent conversation. |
-| Parent notices | Parent run state (preparing/active/settling), held notices and appended receipts. While active, notices enter the next model call together; idle notices can start a run. This is separate from inbox receipts. |
+| Parent notices | `notice-delivery.ts`: run state (preparing/active/settling), held notices and appended receipts. While active, notices enter the next model call together; idle notices can start a run. This is separate from inbox receipts. |
 | Pi messages/questions/exit | `<session>.inbox/`, `.ask/`, `.paused`, `.exiting`, `.exit`; child takes inbox files only after Pi accepts a message, parent takes questions, child/hook/observer publishes completion. Cleanup failure must not redeliver a consumed file. |
 | Native identity/completion | `.native-id`, run-scoped readiness and Codex receipt/detach, agy run log and observation checkpoints. Preserve pane when evidence is missing/ambiguous according to backend policy. |
 | UI and diagnostics | `render.ts` is presentation; Pi widget registration and notifications are lifecycle effects. Diagnostics use tool errors, notices, UI warnings and bounded pane output. |
@@ -42,3 +43,4 @@ Configuration: profiles use project-over-global discovery; model expansion check
 ## Decisions
 
 - **ADR-001 — Replay loadout through one launch planner.** Chosen over a strategy hierarchy or extracting only Pi flags: the same planner dispatches both spawn/resume to backend-specific CLI flags, and scopes initial Pi model, thinking and skills to spawn. Identity materialization is shared by Pi/Claude; their flags and auth semantics are not. Existing snapshots and child argv/env contracts stay intact. `index.ts` still owns reservation, persistence, adoption and supervision.
+- **ADR-002 — Own parent notice delivery separately from child supervision.** One state machine owns hold/release, append/consume and retained-result IDs. It attaches to the same Pi events and extends the live child count until the result enters the conversation. Do not collapse this into an inbox: receipts have a different owner and event boundary.

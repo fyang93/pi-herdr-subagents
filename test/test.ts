@@ -2620,7 +2620,7 @@ describe("adopted profile and lifecycle designs", () => {
           assert.equal(readEntries(seeded.details.sessionFile)[0].parentSession, parent);
         }
       });
-    } finally { Object.assign(deps, saved); process.env = env; testApi.runningSubagents.clear(); testApi.unconsumed.clear(); }
+    } finally { Object.assign(deps, saved); process.env = env; testApi.runningSubagents.clear(); testApi.resetNotices(); }
   });
 
   it("creates private files and directories without chmodding existing ones", () => {
@@ -2925,7 +2925,7 @@ describe("result and question renderers", () => {
         assert.ok(plain(renderer(message, { expanded: true }, theme).render(512)).includes(argument));
       }
     } finally {
-      testApi.appended.clear();
+      testApi.resetNotices();
       rmSync(dir, { recursive: true, force: true });
     }
   });
@@ -3461,7 +3461,7 @@ describe("session shutdown", () => {
     api.sendMessage = (message: any) => { sent.push(message); };
     let messageStart!: (event: any) => void;
     api.on = (event: string, handler: any) => { if (event === "message_start") messageStart = handler; };
-    testApi.unconsumed.clear();
+    testApi.resetNotices();
     testApi.launchDeps.watchSubagent = async (child: any) => {
       testApi.runningSubagents.delete(child.id); // its pane closed
       return { summary: "Done.", exitCode: 0, elapsed: 1 };
@@ -3480,7 +3480,7 @@ describe("session shutdown", () => {
     } finally {
       testApi.launchDeps.watchSubagent = originalWatch;
       testApi.runningSubagents.clear();
-      testApi.unconsumed.clear();
+      testApi.resetNotices();
     }
   });
 
@@ -3495,7 +3495,7 @@ describe("session shutdown", () => {
     api.sendMessage = (message: any, options: any) => { sent.push({ message, options }); };
     const handlers = new Map<string, (event: any, ctx?: any) => any>();
     api.on = (event: string, handler: any) => { handlers.set(event, handler); };
-    testApi.unconsumed.clear();
+    testApi.resetNotices();
     // The first child asks, then finishes, while the parent is working.
     testApi.launchDeps.watchSubagent = async (child: any) => {
       if (child.id === "busy-parent") {
@@ -3547,8 +3547,7 @@ describe("session shutdown", () => {
     } finally {
       testApi.launchDeps.watchSubagent = originalWatch;
       testApi.runningSubagents.clear();
-      testApi.unconsumed.clear();
-      testApi.appended.clear();
+      testApi.resetNotices();
       rmSync(root, { recursive: true, force: true });
     }
   });
@@ -3578,7 +3577,7 @@ describe("session shutdown", () => {
       t.mock.timers.tick(30_000);
       assert.equal(sent.length, 2);
     } finally {
-      testApi.appended.clear();
+      testApi.resetNotices();
     }
   });
 
@@ -3608,7 +3607,7 @@ describe("session shutdown", () => {
       assert.ok(sent.every(({ options }) => options.triggerTurn === true), "each wakes the idle parent");
     } finally {
       testApi.runningSubagents.clear();
-      testApi.appended.clear();
+      testApi.resetNotices();
       rmSync(root, { recursive: true, force: true });
     }
   });
@@ -3654,7 +3653,7 @@ describe("session shutdown", () => {
     let shutdown!: (...args: any[]) => void;
     api.on = (event: string, handler: any) => { if (event === "session_shutdown") shutdown = handler; };
     (subagentsModule as any).default(api);
-    testApi.unconsumed.clear(); // results other tests delivered without Pi taking them in
+    testApi.resetNotices(); // results other tests delivered without Pi taking them in
     const running = { id: "shutdown-test", name: "shutdown-test", task: "task", surface: "terminal_123", startTime: Date.now(), sessionFile: "/missing-session", abortController: new AbortController() };
     const closed: string[] = [];
     try {
