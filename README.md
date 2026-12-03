@@ -88,7 +88,7 @@ You are a specialized agent that does X...
 | `subagent_agents` | string | Comma-separated profiles the child may spawn. A non-empty list grants `subagent`, `subagent_message`, `subagents_list` and restricts targets; empty/omitted denies spawning. An agent cannot spawn its own profile, even if listed |
 | `skills` | string | Comma-separated skill names (also `skill:`); all load with the first task, in one run |
 | `session-mode` | string | `standalone` (default): fresh, unlinked session. `lineage-only`: fresh with `parentSession` linkage for discovery/fork UX, no copied turns. `fork`: copy the caller's active branch up to the assistant message making the spawn call, not an abandoned `/tree` branch |
-| `system-prompt` | string | `append` or `replace`: body becomes the child's system identity. Append also includes the `APPEND_SYSTEM.md` Pi would discover: the role folder's when present, otherwise the global file. Omitted: prepend the body to the task instead |
+| `system-prompt` | string | `append` or `replace`: body becomes the child's system identity. Append also includes the `APPEND_SYSTEM.md` Pi would discover: the role folder's when present, otherwise the global file. Omitted: prepend the body to the task instead. Pi and Claude only; agy and Codex always prepend the body to the first task |
 | `auto-exit` | boolean | Shut down automatically after settled work; recommended for autonomous profiles. See below |
 | `interactive` | boolean | Suppress blocked-dialog notifications when true; default is the inverse of `auto-exit`. Set explicitly to override |
 | `cwd` | string | Default working directory; see [Role folders](#role-folders) |
