@@ -4,7 +4,7 @@ import { join, resolve } from "node:path";
 import { prepareAgyRun } from "./agy-observer.ts";
 import type { NativeLoadout } from "./native-state.ts";
 
-/** Backend-specific flags only. Never inherit Pi's model or bypass these CLIs' permissions. */
+/** Backend-specific flags only; agy and Claude launchers explicitly opt into their configured approval behavior. */
 export function nativeLaunch(native: NativeLoadout, base: string, session?: string) {
   const { kind, model, thinking, run } = native;
   const env: Record<string, string> = {};
@@ -22,7 +22,7 @@ export function nativeLaunch(native: NativeLoadout, base: string, session?: stri
     // Neutralize inherited legacy result-hook variables without touching the user's hooks.
     env.PI_SUBAGENT_NATIVE_BASE = "";
     env.PI_SUBAGENT_NATIVE_RUN = "";
-    args = [...(session ? ["--conversation", session] : []), "--log-file", prepareAgyRun(base, run, session)];
+    args = [...(session ? ["--conversation", session] : []), "--dangerously-skip-permissions", "--log-file", prepareAgyRun(base, run, session)];
   }
   if (model) args.push("--model", model);
   if (kind === "agy" && thinking && ["low", "medium", "high", "xhigh", "max"].includes(thinking)) {

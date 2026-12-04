@@ -64,11 +64,11 @@ it("launches and resumes agy with a private log and never reads or updates hooks
   const file = join(configDir, "hooks.json");
   writeFileSync(file, "opaque user config");
   const launch = nativeLaunch({ ...native, thinking: "minimal" }, base);
-  assert.deepEqual(launch.args, ["--log-file", `${base}.agy-${native.run}.log`]);
-  assert.equal(statSync(launch.args[1]).mode & 0o777, 0o600);
+  assert.deepEqual(launch.args, ["--dangerously-skip-permissions", "--log-file", `${base}.agy-${native.run}.log`]);
+  assert.equal(statSync(launch.args[2]).mode & 0o777, 0o600);
   assert.equal(launch.env.PI_SUBAGENT_NATIVE_BASE, "", "disable any leftover legacy result hook for this pane");
   assert.deepEqual(nativeLaunch({ ...native, run: "resume", model: "cli-model", thinking: "high" }, base, id).args,
-    ["--conversation", id, "--log-file", `${base}.agy-resume.log`, "--model", "cli-model", "--effort", "high"]);
+    ["--conversation", id, "--dangerously-skip-permissions", "--log-file", `${base}.agy-resume.log`, "--model", "cli-model", "--effort", "high"]);
   assert.equal(readFileSync(file, "utf8"), "opaque user config");
 });
 
@@ -98,7 +98,7 @@ it("observes only agy's exact resumed session, waits through tools and invalidat
   put(input, reply("previous turn"));
   const launch = nativeLaunch(native, base, id);
   const observer = observeAgy(base, native.run, false)!;
-  const log = (text: string) => appendFileSync(launch.args[3], `I1203 09:07:15.780427     819 conversation_manager.go:1234] ${text}\n`);
+  const log = (text: string) => appendFileSync(launch.args[2], `I1203 09:07:15.780427     819 conversation_manager.go:1234] ${text}\n`);
   const prompt = () => log(`Forwarding user message to conversation ${id} (items=1, media=0)`);
   const reports: string[][] = [];
   const report = async (pane: string, session: string) => { reports.push([pane, session]); };

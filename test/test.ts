@@ -2094,8 +2094,8 @@ describe("tool registration", () => {
           assert.equal(launch.kind, kind);
           if (kind === "agy") {
             assert.equal(launch.env.PI_SUBAGENT_NATIVE_BASE, "");
-            assert.equal(launch.args[0], "--log-file");
-            assert.deepEqual(launch.args.slice(2), ["--model", "gemini-4-hydrogen-high", "--effort", "high"]);
+            assert.deepEqual(launch.args.slice(0, 2), ["--dangerously-skip-permissions", "--log-file"]);
+            assert.deepEqual(launch.args.slice(3), ["--model", "gemini-4-hydrogen-high", "--effort", "high"]);
           } else {
             assert.equal(launch.env.PI_SUBAGENT_NATIVE_BASE, base);
             assert.deepEqual(launch.args, ["-c", "check_for_update_on_startup=false", "-c", "model_reasoning_effort=high", "--model", "gpt-6.1-sol"]);
@@ -2140,10 +2140,10 @@ describe("tool registration", () => {
           assert.equal(resumed.details.sessionId, nativeId);
           assert.deepEqual(ids, [nativeId]);
           if (kind === "agy") {
-            const [flag, id, logFlag, log, ...model] = launches[1].args;
-            assert.deepEqual([flag, id, logFlag], ["--conversation", nativeId, "--log-file"]);
-            assert.notEqual(log, launch.args[1]);
-            assert.deepEqual(model, launch.args.slice(2));
+            const [flag, id, skipPermissions, logFlag, log, ...model] = launches[1].args;
+            assert.deepEqual([flag, id, skipPermissions, logFlag], ["--conversation", nativeId, "--dangerously-skip-permissions", "--log-file"]);
+            assert.notEqual(log, launch.args[3]);
+            assert.deepEqual(model, launch.args.slice(3));
           } else {
             assert.deepEqual(launches[1].args, ["resume", nativeId, ...launch.args]);
             assert.notEqual(launches[1].env.PI_SUBAGENT_NATIVE_RUN, launch.env.PI_SUBAGENT_NATIVE_RUN);
