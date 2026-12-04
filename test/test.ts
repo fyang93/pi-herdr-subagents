@@ -2079,6 +2079,9 @@ describe("tool registration", () => {
           deps.startAgent = async (launch) => { launches.push(launch); return { surface: "w1:p2", agent: "reviewer" }; };
           deps.promptAgent = async (agent, text) => { prompts.push([agent, text]); };
           deps.promptCodexAgent = async (agent, _base, text) => { prompts.push([agent, text]); };
+          const agyLogs: string[] = [];
+          deps.waitForAgyInput = async log => { assert.ok(existsSync(log)); agyLogs.push(log); };
+          const expectedAgyArgs = (log: string) => ["--dangerously-skip-permissions", "--log-file", log, "--model", "gemini-4-hydrogen-high", "--effort", "high"];
           deps.watchSubagent = async () => ({ summary: "", exitCode: 0, elapsed: 0 });
           const ids: string[] = [];
           deps.findSessionAgent = async (id) => { ids.push(id); return null; };
@@ -2094,8 +2097,7 @@ describe("tool registration", () => {
           assert.equal(launch.kind, kind);
           if (kind === "agy") {
             assert.equal(launch.env.PI_SUBAGENT_NATIVE_BASE, "");
-            assert.deepEqual(launch.args.slice(0, 2), ["--dangerously-skip-permissions", "--log-file"]);
-            assert.deepEqual(launch.args.slice(3), ["--model", "gemini-4-hydrogen-high", "--effort", "high"]);
+            assert.deepEqual(launch.args, expectedAgyArgs(agyLogs[0]));
           } else {
             assert.equal(launch.env.PI_SUBAGENT_NATIVE_BASE, base);
             assert.deepEqual(launch.args, ["-c", "check_for_update_on_startup=false", "-c", "model_reasoning_effort=high", "--model", "gpt-6.1-sol"]);
@@ -2140,10 +2142,8 @@ describe("tool registration", () => {
           assert.equal(resumed.details.sessionId, nativeId);
           assert.deepEqual(ids, [nativeId]);
           if (kind === "agy") {
-            const [flag, id, skipPermissions, logFlag, log, ...model] = launches[1].args;
-            assert.deepEqual([flag, id, skipPermissions, logFlag], ["--conversation", nativeId, "--dangerously-skip-permissions", "--log-file"]);
-            assert.notEqual(log, launch.args[3]);
-            assert.deepEqual(model, launch.args.slice(3));
+            assert.deepEqual(launches[1].args, ["--conversation", nativeId, ...expectedAgyArgs(agyLogs[1])]);
+            assert.notEqual(agyLogs[1], agyLogs[0], "a resumed agy needs a fresh log");
           } else {
             assert.deepEqual(launches[1].args, ["resume", nativeId, ...launch.args]);
             assert.notEqual(launches[1].env.PI_SUBAGENT_NATIVE_RUN, launch.env.PI_SUBAGENT_NATIVE_RUN);
