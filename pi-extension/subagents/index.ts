@@ -11,6 +11,7 @@ import {
   loadAgentDefaults,
   NO_AGENTS,
   resolveModelEnv,
+  resolveThinkingEnv,
   SUBAGENT_ALLOWLIST,
   type AgentDefinition,
 } from "./agents.ts";
@@ -432,6 +433,7 @@ export const __test__ = {
   loadAgentDefaults,
   discoverAgentDefinitions,
   resolveModelEnv,
+  resolveThinkingEnv,
   buildSubagentToolAllowlist,
   uniqueRunningName,
   startingSessions,
@@ -475,7 +477,8 @@ async function launchSubagent(
   // External CLIs accept their own model names and do not inherit Pi's model.
   const effectiveModel = claude ? selectedModel?.replace(/^anthropic\//, "") :
     selectedModel ?? (!def.cli && ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined);
-  const thinking = def.cli ? def.thinking : def.thinking ?? opts.thinking;
+  const defThinking = resolveThinkingEnv(def, ctx.cwd);
+  const thinking = def.cli ? defThinking : defThinking ?? opts.thinking;
   const interactive = def.interactive ?? !def.autoExit;
   const cwd = params.cwd ? resolve(ctx.cwd, params.cwd) : def.cwd ? resolve(getAgentDir(), def.cwd) : ctx.cwd;
   // cwd changes the start directory, not the parent's config/extensions directory.
@@ -938,7 +941,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         const modelErrors: Array<{ name: string; error: string }> = [];
         const agents = list.map((agent) => {
           try {
-            return { ...agent, model: resolveModelEnv(agent.model, ctx.cwd) };
+            return { ...agent, model: resolveModelEnv(agent.model, ctx.cwd), thinking: resolveThinkingEnv(agent, ctx.cwd) };
           } catch (error) {
             modelErrors.push({ name: agent.name, error: error instanceof Error ? error.message : String(error) });
             return agent;

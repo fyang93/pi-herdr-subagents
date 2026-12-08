@@ -284,6 +284,22 @@ it("expands model environment variables and rejects missing values", t => {
   assert.equal(state.resolveModelEnv("${AUDIT_MODEL}", dir), "provider/model");
 });
 
+it("expands thinking variables with a default and rejects unknown levels", t => {
+  const previous = process.env.AUDIT_THINKING;
+  t.after(() => { if (previous === undefined) delete process.env.AUDIT_THINKING; else process.env.AUDIT_THINKING = previous; });
+  delete process.env.AUDIT_THINKING;
+  const dir = fs.mkdtempSync(join(tmpdir(), "thinking-env-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  assert.equal(state.resolveModelEnv("${AUDIT_THINKING:-fixed/model}", dir), "fixed/model");
+  assert.equal(state.resolveThinkingEnv({ thinking: "high" }, dir), "high");
+  assert.equal(state.resolveThinkingEnv({ thinkingRef: "${AUDIT_THINKING:-max}" }, dir), "max");
+  assert.throws(() => state.resolveThinkingEnv({ thinkingRef: "${AUDIT_THINKING}" }, dir), /thinking references unset environment variable/);
+  process.env.AUDIT_THINKING = "xhigh";
+  assert.equal(state.resolveThinkingEnv({ thinkingRef: "${AUDIT_THINKING:-max}" }, dir), "xhigh");
+  process.env.AUDIT_THINKING = "huge";
+  assert.throws(() => state.resolveThinkingEnv({ thinkingRef: "${AUDIT_THINKING}" }, dir), /is not one of/);
+});
+
 it("reports all missing model variables once, including empty values, without rejecting resolved variables", t => {
   const names = ["AUDIT_PROVIDER", "AUDIT_EMPTY_MODEL", "AUDIT_DOTENV_MODEL", "AUDIT_BLANK_MODEL"];
   const previous = names.map(name => process.env[name]);

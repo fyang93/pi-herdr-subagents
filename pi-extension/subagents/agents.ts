@@ -9,13 +9,16 @@ import { parseEnv } from "node:util";
 import { NATIVE_CLIS, type NativeCli } from "./native-state.ts";
 
 type SubagentSessionMode = "standalone" | "lineage-only" | "fork";
-export type ThinkingProfile = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+export const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
+export type ThinkingProfile = (typeof THINKING_LEVELS)[number];
 
 interface AgentDefaults {
   model?: string;
   tools?: string | string[];
   skills?: string;
   thinking?: ThinkingProfile;
+  /** A `thinking` value that references `${NAME}`, resolved at launch like `model`. */
+  thinkingRef?: string;
   /**
    * A non-empty list grants this agent the subagent spawning toolset and limits
    * it to spawning the listed agents — this, not the `tools` list, grants
@@ -90,23 +93,38 @@ function projectEnv(cwd: string): Record<string, string | undefined> {
   try { return parseEnv(readFileSync(join(cwd, ".env"), "utf8")); } catch { return {}; }
 }
 
-/** Expand `${NAME}` from the environment, else from the project's `.env`; report all missing names together. */
-export function resolveModelEnv(model: string | undefined, cwd = process.cwd()): string | undefined {
+/**
+ * Expand `${NAME}` from the environment, else from the project's `.env`; `${NAME:-default}` falls back to
+ * `default` when NAME is unset or blank. Report all missing names together.
+ */
+function resolveEnv(value: string | undefined, field: string, cwd: string): string | undefined {
   let dotenv: Record<string, string | undefined> | undefined;
   const missing = new Set<string>();
-  const resolved = model?.replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g, (match, name: string) => {
-    const value = process.env[name] ?? (dotenv ??= projectEnv(cwd))[name];
-    if (value == null || !value.trim()) {
-      missing.add(name);
-      return match;
-    }
-    return value.trim();
+  const resolved = value?.replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}/g, (match, name: string, fallback?: string) => {
+    const found = process.env[name] ?? (dotenv ??= projectEnv(cwd))[name];
+    if (found != null && found.trim()) return found.trim();
+    if (fallback !== undefined && fallback.trim()) return fallback.trim();
+    missing.add(name);
+    return match;
   });
   if (missing.size) {
     const plural = missing.size > 1;
-    throw new Error(`Subagent model references unset environment variable${plural ? "s" : ""}: ${[...missing].join(", ")}. Set ${plural ? "them" : "it"} in the environment or the project's .env.`);
+    throw new Error(`Subagent ${field} references unset environment variable${plural ? "s" : ""}: ${[...missing].join(", ")}. Set ${plural ? "them" : "it"} in the environment or the project's .env.`);
   }
   return resolved;
+}
+
+export function resolveModelEnv(model: string | undefined, cwd = process.cwd()): string | undefined {
+  return resolveEnv(model, "model", cwd);
+}
+
+/** The definition's thinking level, expanding a `${NAME}` reference; an expanded value must be a known level. */
+export function resolveThinkingEnv(def: Pick<AgentDefaults, "thinking" | "thinkingRef">, cwd = process.cwd()): ThinkingProfile | undefined {
+  if (!def.thinkingRef) return def.thinking;
+  const value = resolveEnv(def.thinkingRef, "thinking", cwd);
+  const level = oneOf(value, THINKING_LEVELS);
+  if (!level) throw new Error(`Subagent thinking "${value}" (from ${def.thinkingRef}) is not one of: ${THINKING_LEVELS.join(", ")}.`);
+  return level;
 }
 
 function parseAgentDefinition(content: string, fallbackName: string): AgentDefinition | null {
@@ -129,7 +147,8 @@ function parseAgentDefinition(content: string, fallbackName: string): AgentDefin
     tools: Array.isArray(frontmatter.tools) ? frontmatter.tools.map(String) : field("tools"),
     systemPromptMode: oneOf(field("system-prompt"), ["append", "replace"] as const),
     skills: field("skill") ?? (typeof frontmatter.skills === "boolean" ? undefined : field("skills")),
-    thinking: oneOf(field("thinking"), ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const),
+    thinking: oneOf(field("thinking"), THINKING_LEVELS),
+    thinkingRef: field("thinking")?.includes("${") ? field("thinking") : undefined,
     subagentAgents: parseCommaList(field("subagent_agents")),
     autoExit: parseOptionalBoolean(frontmatter["auto-exit"]),
     interactive: parseOptionalBoolean(frontmatter.interactive),
