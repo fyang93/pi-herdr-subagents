@@ -7,7 +7,7 @@ import assert from "node:assert/strict";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { codexPromptHash } from "../pi-extension/subagents/native-state.ts";
+import { codexPromptHash, recordCodexReceipt } from "../pi-extension/subagents/native-state.ts";
 import { writeSubagentLoadout } from "../pi-extension/subagents/session-store.ts";
 
 // A fake herdr CLI: logs argv (calls separated by RS, args by NUL), answers from files in its dir.
@@ -322,7 +322,19 @@ it("waits through a provisional Codex receipt and never resends an unconfirmed m
   assert.equal(pending(), false);
   receipt(6, true, "unrelated");
   assert.equal(pending(), false, "a later unrelated receipt cannot revive a settled submission");
-  assert.equal(sends().length, 2, "only the TUI may retry delivery");
+  // Even if another receipt is recorded before the pending guard is polled, the retained history settles it.
+  const controller2 = new AbortController();
+  const submitted2 = herdr.promptCodexAgent("coder", base, text, controller2.signal);
+  for (let i = 0; sends().length < 3 && i < 100; i++) await delay(10);
+  recordCodexReceipt(base, run, { seq: 7, hash, accepted: null });
+  controller2.abort();
+  const pending2 = await submitted2;
+  if (typeof pending2 !== "function") assert.fail("aborted wait must retain the submitted message's receipt guard");
+  assert.equal(pending2(), true);
+  recordCodexReceipt(base, run, { seq: 8, hash, accepted: true });
+  recordCodexReceipt(base, run, { seq: 9, hash: "another-message", accepted: true });
+  assert.equal(pending2(), false, "a subsequent receipt for another message must not wedge pending()");
+  assert.equal(sends().length, 3, "only the TUI may retry delivery");
 });
 
 it("does not close Codex on a completion revoked while a follow-up is being accepted", async () => {

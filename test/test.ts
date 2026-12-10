@@ -2174,6 +2174,32 @@ describe("tool registration", () => {
     run("end", "auto", join(dir, "auto-end"));
     assert.equal(existsSync(join(dir, "auto-end.exit")), false, "an autonomous run ends at Stop, not SessionEnd");
     execFileSync(process.execPath, [hook, "end"], { env: { ...process.env, PI_CLAUDE_HOOK_BASE: "" } }); // not a subagent: no-op
+
+    // Session ownership guard: another Claude session in the same pane cannot overwrite the original subagent's sidecar.
+    const owned = join(dir, "owned");
+    writeSubagentLoadout(owned, {
+      agent: "reviewer", toolAllowlist: null, systemPromptMode: null, identity: null, spawnable: null, cwd: dir, agentDir: dir,
+      claude: { session: "sess-expected", model: null },
+    });
+    run("stop", "auto", owned, JSON.stringify({ session_id: "sess-other", last_assistant_message: "Wrong session." }));
+    assert.equal(existsSync(`${owned}.exit`), false, "mismatched session_id must be ignored");
+    run("end", "keep", owned, JSON.stringify({ session_id: "sess-other" }));
+    assert.equal(existsSync(`${owned}.exit`), false, "mismatched SessionEnd must be ignored");
+    run("stop", "auto", owned, JSON.stringify({ session_id: "sess-expected", last_assistant_message: "Right session." }));
+    assert.deepEqual(JSON.parse(readFileSync(`${owned}.exit`, "utf8")), { type: "done", summary: "Right session." });
+
+    // Large transcript fallback when last_assistant_message is omitted, skipping sidechain messages.
+    const fallback = join(dir, "fallback");
+    const transcript = join(dir, "claude-transcript.jsonl");
+    const rows = [
+      JSON.stringify({ type: "user", message: { role: "user", content: "do work" } }),
+      ...Array.from({ length: 18 }, () => JSON.stringify({ type: "user", message: { role: "user", content: [{ type: "tool_result", content: "x".repeat(64 * 1024) }] } })),
+      JSON.stringify({ type: "assistant", message: { role: "assistant", content: [{ type: "thinking", thinking: "..." }, { type: "text", text: "Recovered from large transcript." }] } }),
+      JSON.stringify({ type: "assistant", isSidechain: true, message: { role: "assistant", content: [{ type: "text", text: "Sidechain noise." }] } }),
+    ];
+    writeFileSync(transcript, rows.join("\n") + "\n");
+    run("stop", "auto", fallback, JSON.stringify({ transcript_path: transcript }));
+    assert.deepEqual(JSON.parse(readFileSync(`${fallback}.exit`, "utf8")), { type: "done", summary: "Recovered from large transcript." });
   });
 
   it("cwd only sets the start directory; a .pi/agent there never replaces the parent's config dir", async () => {

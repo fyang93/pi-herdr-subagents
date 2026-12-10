@@ -12,7 +12,7 @@ import { tmpdir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { codexPromptHash, codexReceipt, nativeRunReady, nativeSessionId } from "./native-state.ts";
+import { codexDetached, codexPromptHash, codexReceipt, codexReceiptFor, nativeRunReady, nativeSessionId } from "./native-state.ts";
 import { readSubagentLoadout } from "./session-store.ts";
 
 const execFileAsync = promisify(execFile);
@@ -156,6 +156,7 @@ async function prepareCodexPrompt(agent: string, pane: string, launch: AgentLaun
       await herdrAsync(["agent", "send-keys", agent, "esc"], { signal });
       skipped = true;
     } else if (!reviewing) {
+      if (codexDetached(base, run)) throw new Error("Codex opened a different thread than requested.");
       const id = nativeRunReady(base, run) ? nativeSessionId(base) : undefined;
       if (id) {
         await herdrAsync(["pane", "report-agent-session", pane, "--source", "herdr:codex", "--agent", "codex", "--agent-session-id", id], { signal });
@@ -262,8 +263,8 @@ export async function promptCodexAgent(agent: string, base: string, text: string
   const hash = codexPromptHash(text);
   const before = codexReceipt(base, native.run)?.seq ?? 0;
   const acknowledged = () => {
-    const receipt = codexReceipt(base, native.run);
-    return receipt && receipt.seq > before && receipt.hash === hash ? receipt.accepted ?? undefined : undefined;
+    const receipt = codexReceiptFor(base, native.run, hash, before);
+    return receipt ? receipt.accepted ?? undefined : undefined;
   };
   let settled = false;
   const pending = () => !(settled ||= acknowledged() !== undefined);

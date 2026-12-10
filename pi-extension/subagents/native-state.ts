@@ -63,18 +63,50 @@ interface CodexReceipt {
   accepted: boolean | null;
 }
 
-export function codexReceipt(base: string, run: string): CodexReceipt | undefined {
+const MAX_CODEX_RECEIPTS = 32;
+
+function isCodexReceipt(value: any): value is CodexReceipt {
+  return !!value && Number.isSafeInteger(value.seq) && typeof value.hash === "string" &&
+    (typeof value.accepted === "boolean" || value.accepted === null);
+}
+
+function readCodexReceipts(base: string, run: string): { latest: CodexReceipt; recent: CodexReceipt[] } | undefined {
   try {
     const entry = JSON.parse(readFileSync(inputPath(base), "utf8"));
-    if (entry?.run === run && Number.isSafeInteger(entry.seq) && typeof entry.hash === "string" &&
-        (typeof entry.accepted === "boolean" || entry.accepted === null)) {
-      return { seq: entry.seq, hash: entry.hash, accepted: entry.accepted };
-    }
+    if (entry?.run !== run || !isCodexReceipt(entry)) return undefined;
+    const latest: CodexReceipt = { seq: entry.seq, hash: entry.hash, accepted: entry.accepted };
+    const rawRecent = (entry as { recent?: unknown }).recent;
+    const recent = Array.isArray(rawRecent)
+      ? rawRecent.filter(isCodexReceipt).map(({ seq, hash, accepted }: CodexReceipt) => ({ seq, hash, accepted }))
+      : [];
+    return { latest, recent };
   } catch { /* No acknowledgment yet. */ }
 }
 
+export function codexReceipt(base: string, run: string): CodexReceipt | undefined {
+  return readCodexReceipts(base, run)?.latest;
+}
+
+/** Find the latest receipt for a specific prompt after `afterSeq`, even if another message arrived afterward. */
+export function codexReceiptFor(base: string, run: string, hash: string, afterSeq: number): CodexReceipt | undefined {
+  const state = readCodexReceipts(base, run);
+  if (!state) return undefined;
+  let match: CodexReceipt | undefined;
+  for (const item of [...state.recent, state.latest]) {
+    if (item.seq > afterSeq && item.hash === hash && (!match || item.seq >= match.seq)) {
+      match = item;
+    }
+  }
+  return match;
+}
+
 export function recordCodexReceipt(base: string, run: string, receipt: CodexReceipt): void {
-  writeAtomicFile(inputPath(base), JSON.stringify({ run, ...receipt }));
+  const existing = readCodexReceipts(base, run);
+  const prior = existing ? [...existing.recent, existing.latest] : [];
+  const merged = [...prior.filter(item => item.seq !== receipt.seq), receipt]
+    .sort((a, b) => a.seq - b.seq)
+    .slice(-MAX_CODEX_RECEIPTS);
+  writeAtomicFile(inputPath(base), JSON.stringify({ run, ...receipt, recent: merged }));
 }
 
 export function clearNativeInputState(base: string): void {

@@ -5,12 +5,12 @@ import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSyn
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { nativeLaunch } from "../pi-extension/subagents/native-cli.ts";
-import { observeAgy, waitForAgyInput } from "../pi-extension/subagents/agy-observer.ts";
+import { observeAgy, prepareAgyRun, waitForAgyInput } from "../pi-extension/subagents/agy-observer.ts";
 import { prepareChildLaunch } from "../pi-extension/subagents/child-launch.ts";
 import { loadAgentDefaults } from "../pi-extension/subagents/agents.ts";
 import { readSubagentLoadout, writeSubagentLoadout } from "../pi-extension/subagents/session-store.ts";
 import {
-  clearNativeInputState, codexDetached, codexPromptHash, codexReceipt,
+  clearNativeInputState, codexDetached, codexPromptHash, codexReceipt, codexReceiptFor,
   nativeRunReady, nativeSessionId, recordCodexDetach, recordCodexReceipt, recordNativeSession, type NativeCli,
 } from "../pi-extension/subagents/native-state.ts";
 import { observeCodex } from "../pi-extension/subagents/codex-bridge.ts";
@@ -248,4 +248,138 @@ it("appends profile args to every CLI's launch, unchanged and last", async t => 
     await prepareChildLaunch("g", join(dir, "g"), dir, { ...base, native: { kind: "agy", model: null, run: "r", autoExit: true } }, { kind: "spawn", autoExit: true }),
   ];
   for (const launch of launches) assert.deepEqual(launch.args.slice(-2), args, launch.kind);
+});
+
+it("completes agy runs whose transcript exceeds 1 MiB, handles chunk-straddling UTF-8, resumes accurately, and handles > 4 MiB logs", async t => {
+  const { dir, base } = fixture(t, "agy", true);
+  const logs = join(dir, ".gemini", "antigravity-cli", "brain", id, ".system_generated", "logs");
+  mkdirSync(logs, { recursive: true });
+  const transcript = join(logs, "transcript_full.jsonl");
+  const run = "large-run";
+  const logPath = prepareAgyRun(base, run);
+  const header = "I1203 09:07:15.780427     819 conversation_manager.go:1234] ";
+  // Include > 4 MiB of filler log noise plus an overlong line (> 8 KiB) before the real protocol lines.
+  const filler = `${header}${"n".repeat(120)}\n`.repeat(30_000) + `${header}${"z".repeat(16 * 1024)}\n`;
+  writeFileSync(logPath, `${filler}${header}Streaming conversation ${id}\n${header}Forwarding user message to conversation ${id} (items=1, media=0)\n`);
+  assert.ok(statSync(logPath).size > 4 * 1024 * 1024);
+
+  const utf8Answer = `${"汉".repeat(25_000)}🎉 final answer`;
+  const steps = [
+    { type: "USER_INPUT", source: "USER_EXPLICIT", status: "DONE", content: "first prompt" },
+    ...Array.from({ length: 18 }, () => ({ type: "GENERIC", source: "MODEL", status: "DONE", content: "x".repeat(64 * 1024) })),
+    { type: "PLANNER_RESPONSE", source: "MODEL", status: "DONE", content: utf8Answer },
+  ];
+  const serialized = steps.map((step, step_index) => JSON.stringify({ ...step, step_index })).join("\n") + "\n";
+  assert.ok(Buffer.byteLength(serialized) > 1024 * 1024);
+  writeFileSync(transcript, serialized);
+
+  const observer = observeAgy(base, run, true)!;
+  const pane = { status: "idle", session: id, pane: "w1:p2" };
+  for (const now of [0, 1000, 2000]) {
+    assert.equal(await observer.tick(pane, () => { throw new Error("session is already registered"); }, now), undefined);
+  }
+  assert.equal(existsSync(`${base}.native-ready`), true);
+  assert.equal(existsSync(`${base}.agy-result.json`), true);
+  assert.equal(existsSync(`${base}.exit`), true);
+  assert.equal(observer.holdExit(), false);
+  assert.deepEqual(readJson(`${base}.exit`), { type: "done", summary: utf8Answer });
+
+  // Follow-up turn appended after the > 1 MiB transcript should settle cleanly via incremental scanning.
+  appendFileSync(logPath, `${header}Forwarding user message to conversation ${id} (items=1, media=0)\n`);
+  await observer.tick(pane, async () => {}, 3000);
+  assert.equal(existsSync(`${base}.exit`), false);
+  appendFileSync(transcript, [
+    JSON.stringify({ step_index: steps.length, type: "USER_INPUT", source: "USER_EXPLICIT", status: "DONE", content: "follow-up" }),
+    JSON.stringify({ step_index: steps.length + 1, type: "PLANNER_RESPONSE", source: "MODEL", status: "DONE", content: "second answer" }),
+  ].join("\n") + "\n");
+  await observer.tick(pane, async () => {}, 4000);
+  await observer.tick(pane, async () => {}, 5000);
+  assert.deepEqual(readJson(`${base}.exit`), { type: "done", summary: "second answer" });
+  assert.equal(observer.holdExit(), false);
+
+  // Resuming from the large transcript sets `after` to the true last step index.
+  rmSync(`${base}.exit`, { force: true });
+  rmSync(`${base}.agy-result.json`, { force: true });
+  const resumedRun = "resumed-large";
+  const resumedLog = prepareAgyRun(base, resumedRun, id);
+  writeFileSync(resumedLog, `${header}Streaming conversation ${id}\n${header}Forwarding user message to conversation ${id} (items=1, media=0)\n`);
+  const resumed = observeAgy(base, resumedRun, true)!;
+  await resumed.tick(pane, async () => {}, 0);
+  await resumed.tick(pane, async () => {}, 1000);
+  assert.equal(existsSync(`${base}.exit`), false, "resumed run must not complete on the prior > 1 MiB turn");
+  appendFileSync(transcript, [
+    JSON.stringify({ step_index: steps.length + 2, type: "USER_INPUT", source: "USER_EXPLICIT", status: "DONE", content: "resumed prompt" }),
+    JSON.stringify({ step_index: steps.length + 3, type: "PLANNER_RESPONSE", source: "MODEL", status: "DONE", content: "resumed answer" }),
+  ].join("\n") + "\n");
+  await resumed.tick(pane, async () => {}, 2000);
+  await resumed.tick(pane, async () => {}, 3000);
+  assert.deepEqual(readJson(`${base}.exit`), { type: "done", summary: "resumed answer" });
+});
+
+it("recovers from transient partial agy transcript writes and reports persistent unreadable transcripts", async t => {
+  const { dir, base } = fixture(t, "agy", true);
+  const logs = join(dir, ".gemini", "antigravity-cli", "brain", id, ".system_generated", "logs");
+  mkdirSync(logs, { recursive: true });
+  const transcript = join(logs, "transcript_full.jsonl");
+  const run = "error-run";
+  const logPath = prepareAgyRun(base, run);
+  const header = "I1203 09:07:15.780427     819 conversation_manager.go:1234] ";
+  writeFileSync(logPath, `${header}Streaming conversation ${id}\n${header}Forwarding user message to conversation ${id} (items=1, media=0)\n`);
+  const observer = observeAgy(base, run, true)!;
+  const pane = { status: "idle", session: id, pane: "w1:p2" };
+
+  // A transient partial write resolves on the next tick once the line completes.
+  const line0 = JSON.stringify({ step_index: 0, type: "USER_INPUT", status: "DONE", content: "hi" }) + "\n";
+  const line1 = JSON.stringify({ step_index: 1, type: "PLANNER_RESPONSE", source: "MODEL", status: "DONE", content: "ok" }) + "\n";
+  writeFileSync(transcript, line0 + line1.slice(0, 20));
+  assert.equal(await observer.tick(pane, async () => {}, 0), undefined);
+  assert.equal(await observer.tick(pane, async () => {}, 1000), undefined);
+  writeFileSync(transcript, line0 + line1);
+  assert.equal(await observer.tick(pane, async () => {}, 2000), undefined);
+  assert.equal(await observer.tick(pane, async () => {}, 3000), undefined);
+  assert.deepEqual(readJson(`${base}.exit`), { type: "done", summary: "ok" });
+
+  // A sustained malformed transcript surfaces an error instead of waiting forever.
+  appendFileSync(logPath, `${header}Forwarding user message to conversation ${id} (items=1, media=0)\n`);
+  writeFileSync(transcript, '{"not":"a step"}\n');
+  assert.equal(await observer.tick(pane, async () => {}, 4000), undefined);
+  assert.equal(await observer.tick(pane, async () => {}, 6000), undefined);
+  const err = await observer.tick(pane, async () => {}, 7000);
+  assert.match(err ?? "", /Could not read agy transcript.*Unknown agy transcript format.*pane was left open/);
+});
+
+it("handles in-place agy transcript updates when a USER_INPUT transitions from RUNNING to DONE", async t => {
+  const { dir, base } = fixture(t, "agy", true);
+  const logs = join(dir, ".gemini", "antigravity-cli", "brain", id, ".system_generated", "logs");
+  mkdirSync(logs, { recursive: true });
+  const transcript = join(logs, "transcript_full.jsonl");
+  const run = "inplace-run";
+  const logPath = prepareAgyRun(base, run);
+  const header = "I1203 09:07:15.780427     819 conversation_manager.go:1234] ";
+  writeFileSync(logPath, `${header}Streaming conversation ${id}\n${header}Forwarding user message to conversation ${id} (items=1, media=0)\n`);
+  const observer = observeAgy(base, run, true)!;
+  const pane = { status: "idle", session: id, pane: "w1:p2" };
+
+  writeFileSync(transcript, JSON.stringify({ step_index: 0, type: "USER_INPUT", status: "RUNNING", content: "hi" }) + "\n");
+  await observer.tick(pane, async () => {}, 0);
+  assert.equal(existsSync(`${base}.exit`), false);
+  writeFileSync(transcript, [
+    JSON.stringify({ step_index: 0, type: "USER_INPUT", status: "DONE", content: "hi" }),
+    JSON.stringify({ step_index: 1, type: "PLANNER_RESPONSE", source: "MODEL", status: "DONE", content: "done" }),
+  ].join("\n") + "\n");
+  await observer.tick(pane, async () => {}, 1000);
+  await observer.tick(pane, async () => {}, 2000);
+  assert.deepEqual(readJson(`${base}.exit`), { type: "done", summary: "done" });
+});
+
+it("retains recent Codex receipts so a later unrelated submission cannot hide an earlier prompt's acceptance", t => {
+  const { base, native } = fixture(t, "codex", true);
+  const h1 = codexPromptHash("first prompt");
+  const h2 = codexPromptHash("second prompt");
+  recordCodexReceipt(base, native.run, { seq: 1, hash: h1, accepted: null });
+  recordCodexReceipt(base, native.run, { seq: 2, hash: h1, accepted: true });
+  recordCodexReceipt(base, native.run, { seq: 3, hash: h2, accepted: true });
+  assert.deepEqual(codexReceipt(base, native.run), { seq: 3, hash: h2, accepted: true });
+  assert.deepEqual(codexReceiptFor(base, native.run, h1, 0), { seq: 2, hash: h1, accepted: true });
+  assert.equal(codexReceiptFor(base, native.run, h1, 2), undefined);
 });

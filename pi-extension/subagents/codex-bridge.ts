@@ -171,6 +171,7 @@ async function relay(dir: string, expected?: string) {
     server.once("error", stop);
     server.once("close", stop);
     server.stdin.on("error", stop);
+    server.stdout.on("error", stop);
     const observe = (fn: (line: string) => void, line: string) => {
       try { fn(line); } catch { /* Observability must not alter any TUI message. */ }
     };
