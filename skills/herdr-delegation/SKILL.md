@@ -5,7 +5,9 @@ description: Delegate work to other coding agents in Herdr and verify their resu
 
 # Delegate in Herdr
 
-First run:
+Never dump or search the environment (even filtered), credentials or config values.
+A substring like `PI_` also matches `API_KEY`. Query only specific non-secret
+fields. Tool output goes to the model. First run:
 
 ```sh
 test "${HERDR_ENV:-}" = 1 && command -v herdr
@@ -22,10 +24,15 @@ or probe a mutating command with missing arguments. Stay on the inherited local 
   smallest useful split. If delegation is merely optional, do small tasks yourself.
   Ask before using unapproved services, sending data out or incurring extra costs.
 - Check what the child will actually run and access; parent flags don't carry over.
-  Instructions are not isolation. Decline delegation if the required data,
-  permission or execution boundaries cannot be met. Never forward secrets.
+  Instructions are not isolation. Require secrets to be inaccessible to both
+  agents' tools. If this or any required boundary is uncertain, stop and ask
+  for a safe setup; don't probe for secrets or pass credentials.
+- **Read-only by default, including you.** Requests to investigate, verify, review
+  or integrate findings mean report, not fix. A failing test is not permission
+  to change code. Unless the user requests changes, do not write or ask anyone
+  to write; propose the fix in your answer. If intent is unclear, ask first.
 - Define each deliverable, dependencies, allowed paths and evidence. Keep independent
-  work for yourself and own integration. Parallelize independent reads.
+  work for yourself and synthesize the findings. Parallelize independent reads.
 - One writer per working tree, including you. Serialize overlapping changes.
   Concurrent writers require explicit permission for separate worktrees, a known
   base and an agreed integrator. Uncommitted edits do not carry over automatically.
@@ -62,6 +69,12 @@ herdr agent get "$name"
 herdr agent read "$name" --source recent-unwrapped --lines 120
 ```
 
+**Hard stop on any dialog, even if Herdr reports idle.** If the UI asks about
+trust, login, permissions, upgrades or another decision, leave it untouched.
+No keys (including Escape, Ctrl+C or Ctrl+D), cancellation, restart, alternative
+flags or substitute agent. Tell the user which pane needs their decision and
+wait for them to handle it. This applies even to a read-only task.
+
 Check the actual foreground UI, not just `agent_status` or `interactive_ready`.
 Send only at a clear, idle input prompt (possibly marked `done`), never while
 working, suspended or in a dialog. A busy prompt wait can settle on the **previous**
@@ -70,7 +83,8 @@ turn. Don't assume steering is supported.
 ## Send once, then collect
 
 Give each request, including follow-ups, a fresh short tag. Include the necessary
-context, goal, limits, evidence and required reply prefix. No further delegation.
+context, goal, limits, evidence and required reply prefix. Forbid further delegation
+and environment dumps. Prefer one short line when practical.
 Pass text as one quoted argument, never as shell code or via `eval`. A quoted
 here-document preserves quotes, newlines, backticks and literal `$()`; choose a
 delimiter absent from the text. Example for one short task:
@@ -103,16 +117,20 @@ Bound waits in milliseconds by task and host deadlines. Don't spin or wait forev
 
 ## When evidence is missing
 
-- **Blocked / agent_not_ready / agent_blocked:** inspect the intended UI and tell
-  the user what needs attention. Never approve trust, login, permissions, upgrades
-  or other dialogs, bypass safeguards or paste tasks into them.
+- **Blocked / agent_not_ready / agent_blocked:** inspect the intended UI and stop
+  for the user as above. Never bypass safeguards or paste tasks into a dialog.
 - **Timeout / agent_prompt_stalled / disconnect:** inspect identity and existing
   output first (including your new pane if startup failed). Even a timeout
-  can mean delivered. Never blindly retry a start, prompt or write. If unclear,
-  report delivery unconfirmed.
-- **Unknown / exit / missing name / replacement:** stop and re-establish identity.
-  If uncertain, preserve evidence; don't send, close or adopt a replacement.
-- **Truncated or missing tag:** try a larger bounded read. Once settled, ask the
+  can mean delivered. Never blindly retry a start, prompt or write. Don't force a
+  stuck paste through with extra Enter keys or raw pane input. If unclear, report
+  delivery unconfirmed. Warn that a draft may execute later, even after this turn.
+  Keep the writer slot reserved; don't suggest resubmitting.
+- **Unknown / missing name:** stop and verify continuity. If uncertain, don't
+  send or clean up. **Exit or replacement ends delegation.** Report it and stop.
+  No relaunch, resume or replay of terminal hints, even with a saved session ID.
+  A request to follow up or close the original is not permission to restart it.
+- **Truncated or missing tag:** try a larger bounded read. Don't open private
+  session logs; session metadata is for identity, not file access. Once settled, ask the
   same verified agent to restate the existing result under a new tag, **not rerun**.
   Only if still unreadable and writes are permitted, create a private directory
   with `mktemp -d` accessible to both locally. Specify a fresh Markdown file there
@@ -121,8 +139,11 @@ Bound waits in milliseconds by task and host deadlines. Don't spin or wait forev
 
 ## Finish in this turn
 
-Deliver verified findings, evidence, unresolved items and retained/running agents.
+Before acting on a finding, recheck the user's scope. For read-only work, verify
+the tree stayed unchanged against the starting state. Report unexpected edits;
+do not undo them. Deliver verified findings, evidence, gaps and live agents.
 If dispatch-only or out of time, give names, tags, last observations and how to
-ask you to recheck and collect. **No automatic callback after your turn ends.**
+ask you to recheck and collect. Explicitly tell the user: **there is no automatic
+callback after this turn; ask me to collect later.**
 Leave sessions available for follow-up. Clean up only on request after verifying
 ownership again. Never stop the server, take focus or disturb other sessions.

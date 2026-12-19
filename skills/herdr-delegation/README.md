@@ -4,12 +4,23 @@ A single instruction file for coordinating local coding agents through Herdr's
 CLI. The parent decides how to divide work, stays active to collect replies and
 checks the evidence itself. No roles, helper processes or package install.
 
-**Not a replacement for pi-herdr-subagents.** We checked CLI behavior and Pi
-skill loading with scripted replies, not autonomous delegation by a real model.
-No model or cross-CLI pairing is certified. See the [evaluation](../../docs/herdr-delegation-eval.md)
-for evidence and gaps. This README is not needed at runtime.
+**Do not migrate.** Real DeepSeek runs demonstrated Pi → Pi delegation, but
+also exposed credentials in tool output. Pi → OpenCode produced a verified fix
+once; another write started after the parent had already reported a stall.
+See the [evaluation](../../docs/herdr-delegation-eval.md) for the failed safety
+checks. This README is not needed at runtime.
 
-## Try it without installing
+## Before any experiment
+
+Keep provider authentication **outside the reach of both agents' tools**.
+An isolated HOME alone is insufficient. A shell can expose inherited variables;
+even filtering for `PI_` matches `API_KEY`. Tool output can enter transcripts
+and later model requests. A model can also act before it reads this skill.
+Use an independently verified isolation boundary for secrets and repository
+access. Check it with dummy data before real inference. If you cannot enforce
+it, don't run this experiment. Instructions and tool lists are not a sandbox.
+
+## Load temporarily in an isolated test environment
 
 1. Use a disposable repository and a fresh named Herdr test session. Start
    Herdr **from a separate shell outside your normal session**, with isolated
@@ -75,9 +86,10 @@ selection misses, record that miss before retrying with the explicit command.
   using its earlier findings.” For dispatch-only work: “Collect and verify the
   pending Herdr result for NAME, tag TAG.” **There is no automatic callback**
   once the parent turn ends. A name is not a resumable session ID.
-- Handle trust, login, permissions and cost decisions yourself. A read-only
-  instruction is not a sandbox. Use enforced isolation where required. Don't
-  use this for unapproved data sharing or simultaneous writes to a shared tree.
+- Handle trust, login, permissions and cost decisions yourself. Don't use
+  this for unapproved data sharing or simultaneous writes to a shared tree.
+  After a timeout, even a visible draft may execute later. Don't press Enter,
+  reassign the write or retry until you establish what happened.
 - Prefer the extension for automatic delivery, saved profiles, ordered steering,
   restart recovery or usage reporting where available. Neither path guarantees
   permissions merely by describing them in a prompt.
