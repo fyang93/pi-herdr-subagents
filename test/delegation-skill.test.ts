@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { once } from "node:events";
 import { setTimeout as sleep } from "node:timers/promises";
 import { execFileSync, spawn } from "node:child_process";
-import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
@@ -97,6 +97,11 @@ switch (group + " " + command) {
     const split = JSON.parse(fs.readFileSync("split-" + name, "utf8"));
     const env = {...process.env, HOME: process.cwd() + "/home", HERDR_PANE_ID: name};
     for (const key of ["HD_ENTRY","HD_JOB"]) env[key] = split.find(x => x.startsWith(key + "=")).slice(key.length+1);
+    if (fs.existsSync("expire-before-claim")) {
+      const path = env.HD_JOB + "/request";
+      const request = JSON.parse(fs.readFileSync(path));
+      fs.writeFileSync(path, JSON.stringify({ ...request, deadline: Date.now() - 1 }));
+    }
     require("node:child_process").execFileSync(env.HD_ENTRY, ["internal"], {env});
     process.exit(0);
   }
@@ -340,7 +345,40 @@ if (args[0] === "run") {
     const [bad, good] = JSON.parse((e as {stdout:string}).stdout);
     return bad.status === "unconfirmed" && !bad.result && good.result === "Reply: good";
   });
+  writeFileSync(join(dir, "expire-before-claim"), "");
+  const before = readdirSync(dir).filter(f => f.startsWith("ses_"));
+  assert.throws(() => call("run", "--task", "too late", ...options), (e: unknown) =>
+    JSON.parse((e as { stdout: string }).stdout).reason === "native_timeout");
+  assert.deepEqual(readdirSync(dir).filter(f => f.startsWith("ses_")), before);
   assert.ok(!readdirSync(dir).includes("unsafe"));
+});
+
+test("a claimed native job removes its private reply if its caller dies", { skip: process.platform !== "linux" }, async t => {
+  const { dir, env } = statelessFixture(t);
+  const [global] = configFiles(dir);
+  writeFileSync(global, '{"harnesses":{"opencode":{}}}');
+  writeFileSync(join(dir, "opencode"), `#!${process.execPath}
+const fs = require("node:fs");
+fs.writeFileSync("claimed", "");
+for (let i = 0; i < 250 && !fs.existsSync("finish"); i++)
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+process.exit(1);
+`, { mode: 0o700 });
+  const owner = spawn(cli, ["run", "--kind", "opencode", "--task", "test"], { cwd: dir, env, stdio: "ignore" });
+  const exited = once(owner, "exit");
+  try {
+    for (let i = 0; i < 150 && !existsSync(join(dir, "claimed")); i++) await sleep(20);
+    assert.ok(existsSync(join(dir, "claimed")));
+  } finally {
+    owner.kill("SIGKILL");
+    await exited;
+    writeFileSync(join(dir, "finish"), "");
+  }
+  const split = readdirSync(dir).find(f => f.startsWith("split-"))!;
+  const args: string[] = JSON.parse(readFileSync(join(dir, split), "utf8"));
+  const job = args.find(s => s.startsWith("HD_JOB="))!.slice("HD_JOB=".length);
+  for (let i = 0; i < 150 && existsSync(job); i++) await sleep(20);
+  assert.ok(!existsSync(job));
 });
 
 test("Claude API failures return a safe reason from this launch, never the provider's private error text", t => {
@@ -384,6 +422,21 @@ const id = require("node:crypto").randomUUID();
 const value = args.at(-1);
 if (!value.startsWith("--print=") || process.env.HERDR_PANE_ID === "w1:p1") process.exit(1);
 const task = value.slice("--print=".length);
+if (task === "quota") {
+  console.error('AGY_ERROR: {"status":"RESOURCE_EXHAUSTED","error_code":429,"code_kind":"http","short_error":"secret"}');
+  process.exit(3);
+}
+const log = args[args.indexOf("--log-file") + 1];
+if (log && log !== args[0] && task !== "no-log") {
+  const prefix = "I1220 11:09:49.374877       1 ";
+  const messages = [
+    "manager.go:795] Initializing CLI store manager for workspace " + (task === "other-cwd" ? "/other" : process.cwd()),
+    "server.go:1579] Created conversation " + (task === "reused" ? "other" : id) + " (backend=BACKEND_TYPE_UNSPECIFIED)",
+    "session.go:221] Print mode: conversation=" + (task === "other-session" ? "other" : id) + ", sending message",
+  ];
+  if (task === "ambiguous") messages.push(messages[2]);
+  fs.writeFileSync(log, messages.map(m => prefix + m).join("\\n") + "\\n");
+}
 const folder = path.join(process.env.HOME, ".gemini/antigravity-cli/brain", id, ".system_generated/logs");
 if (task !== "missing") {
   fs.mkdirSync(folder, {recursive:true});
@@ -399,12 +452,17 @@ console.log(JSON.stringify({conversation_id:id,status:task==="failed"?"ERROR":"S
   assert.throws(() => call("run", "--task", "disallowed default"));
   const task = "first\n--flag; $(touch unsafe)";
   assert.equal(JSON.parse(call("run", "--kind", "agy", "--task", task)).result, "actual " + task);
-  for (const problem of ["missing", "failed", "cut"]) {
+  for (const problem of ["missing", "failed", "cut", "reused", "other-cwd", "other-session", "no-log", "ambiguous"]) {
     assert.throws(() => call("run", "--kind", "agy", "--task", problem), (e: unknown) => {
       const reply = JSON.parse((e as {stdout:string}).stdout);
       return reply.status === "unconfirmed" && !reply.result;
     });
   }
+  assert.throws(() => call("run", "--kind", "agy", "--task", "quota"), (e: unknown) => {
+    const { stdout, stderr } = e as { stdout: string; stderr: string };
+    assert.doesNotMatch(stdout + stderr, /secret/);
+    return JSON.parse(stdout).reason === "agy_rate_limited";
+  });
   writeFileSync(join(dir, "signed-out"), "");
   assert.throws(() => call("run", "--kind", "agy", "--task", task), (e: unknown) =>
     JSON.parse((e as {stdout:string}).stdout).reason === "agy_auth_unconfirmed");
