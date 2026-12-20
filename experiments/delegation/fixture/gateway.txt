@@ -1,0 +1,4 @@
+Incident GW-41C7. The gateway forwards Retry-After as text or leaves it absent.
+The upstream sends delta seconds, not dates. Accept only a string of one or more ASCII digits, after trimming whitespace.
+Zero is valid. Signed, fractional, mixed, blank and non-string inputs require the existing exponential fallback.
+Reported case: attempt=1, header="0" delayed 500 ms; an immediate retry was expected.

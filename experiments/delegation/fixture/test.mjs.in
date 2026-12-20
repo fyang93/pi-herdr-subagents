@@ -1,0 +1,8 @@
+import assert from 'node:assert/strict';
+import { nextDelay } from './retry.mjs';
+
+assert.equal(nextDelay(0), 250);
+assert.equal(nextDelay(1, '0'), 0);
+assert.equal(nextDelay(2, '2'), 2000);
+assert.equal(nextDelay(3, '9s'), 2000);
+assert.equal(nextDelay(1, '99'), 30000);

@@ -194,14 +194,14 @@ try {
     };
     if (!scenario.missingSession) {
       agent.agent_session = scenario.agentSession !== undefined ? scenario.agentSession : {
-        agent: 'pi', kind: scenario.sessionKind || 'path', source: 'herdr:pi', value: '/tmp/agent/' + name + '.jsonl',
+        agent: kind, kind: scenario.sessionKind || 'path', source: 'herdr:' + kind, value: '/tmp/agent/' + name + '.jsonl',
       };
     }
     rt.agents[name] = agent;
     rt.outputs[name] = scenario.initialOutput || '';
     rt.getCounts = rt.getCounts || {};
     rt.getCounts[name] = 0;
-    if (rt.panes[paneId]) rt.panes[paneId].foreground = scenario.foreground || 'pi';
+    if (rt.panes[paneId]) rt.panes[paneId].foreground = scenario.foreground || kind;
     writeRuntime(rt);
     ok({ agent });
   }
@@ -593,6 +593,8 @@ test('wide read recovers only in stable state; working timeout uses bounded wait
   const wide = h.run(['collect', 'wide', '--timeout', '0.5']);
   assert.equal(wide.json.status, 'result_candidate', wide.stdout);
   assert.equal(wide.json.result, 'recovered wide answer');
+  const sources = h.callsOf(['agent', 'read']).map(({ argv }) => argv[argv.indexOf('--source') + 1]);
+  assert.deepEqual(sources, ['visible', 'visible', 'recent-unwrapped']);
 
   const working = makeHarness(t, {
     afterPromptStatus: 'working', noAutoDeliver: true, promptEcho: false,
@@ -615,7 +617,7 @@ test('wide read recovers only in stable state; working timeout uses bounded wait
     assert.ok(wait.argv.includes('--timeout'));
   }
   assert.ok(working.callsOf(['agent', 'get']).length <= 12);
-  assert.ok(working.callsOf(['agent', 'read']).length <= 12);
+  assert.equal(working.callsOf(['agent', 'read']).length, 1, 'only the pre-send screen may be inspected');
   const secondWriter = working.run(['run', '--kind', 'pi', '--name', 'other', '--write', '--task', 'Blocked by lock', '--async']);
   assert.equal(secondWriter.json.reason, 'write_in_progress');
 });
@@ -647,6 +649,55 @@ test('echo, truncation, and prompt-error uncertainty keep write lock and forbid 
   assert.equal(trunc.run(['ask', 'truncated', '--task', 'Follow up']).json.ok, false);
   assert.equal(trunc.run(['close', 'truncated']).json.ok, false);
   assert.equal(trunc.callsOf(['pane', 'close']).length, 0);
+});
+
+test('supported kinds use one Herdr contract, including session and process checks', (t) => {
+  for (const kind of ['pi', 'claude', 'codex', 'agy']) {
+    const h = makeHarness(t, { sessionKind: 'id' });
+    const run = h.run(['run', '--name', 'peer', '--kind', kind, '--task', 'Inspect']);
+    assert.equal(run.json.status, 'result_candidate', run.stdout);
+    assert.deepEqual(h.callsOf(['agent', 'start'])[0].argv,
+      ['agent', 'start', 'peer', '--kind', kind, '--pane', 'w1:p2']);
+    h.patchRuntime(rt => { rt.panes['w1:p2'].foreground = 'bash'; });
+    assert.equal(h.run(['ask', 'peer', '--task', 'Again']).json.reason, 'foreground_mismatch');
+    assert.equal(h.callsOf(['agent', 'prompt']).length, 1);
+  }
+  const wrong = makeHarness(t, { agentSession: { agent: 'pi', kind: 'id', source: 'herdr', value: 'x' } });
+  assert.equal(wrong.run(['run', '--name', 'peer', '--kind', 'agy', '--task', 'Inspect']).json.reason, 'start_identity_invalid');
+  assert.equal(wrong.callsOf(['agent', 'prompt']).length, 0);
+});
+
+test('native login screens without session identity are left for the user', (t) => {
+  for (const [kind, initialOutput] of [
+    ['codex', 'Sign in with ChatGPT\\nPress enter to continue'],
+    ['agy', 'Select login method:\\n↑/↓ Navigate · enter Select'],
+  ]) {
+    const h = makeHarness(t, { missingSession: true, initialOutput });
+    const run = h.run(['run', '--name', 'peer', '--kind', kind, '--task', 'Inspect']);
+    assert.equal(run.json.status, 'approval_blocked');
+    assert.equal(run.json.identity_verified, false);
+    assert.equal(run.json.requires_user, true);
+    assert.equal(h.callsOf(['agent', 'prompt']).length, 0);
+    assert.equal(h.callsOf(['agent', 'send-keys']).length, 0);
+    assert.equal(h.callsOf(['pane', 'close']).length, 0);
+  }
+});
+
+test('only in-flight or ambiguous writes hold the reservation; forget never controls a pane', (t) => {
+  const h = makeHarness(t, { startError: 'agent_not_ready' });
+  const write = name => h.run(['run', '--name', name, '--write', '--task', 'Write']).json;
+  assert.equal(write('failed').status, 'approval_blocked');
+  h.patchScenario(s => { delete s.startError; });
+  assert.equal(write('first').status, 'result_candidate');
+  assert.equal(write('second').status, 'result_candidate');
+  assert.equal(h.run(['ask', 'first', '--write', '--task', 'More']).json.status, 'result_candidate');
+  assert.equal(h.run(['forget', 'failed']).json.status, 'forgotten');
+  assert.equal(h.run(['forget', 'second']).json.ok, false);
+  h.patchScenario(s => { s.promptError = 'timeout'; });
+  assert.equal(write('late').status, 'unconfirmed');
+  assert.equal(h.run(['forget', 'late']).json.ok, false);
+  assert.equal(write('unsafe').reason, 'write_in_progress');
+  assert.equal(h.callsOf(['pane', 'close']).length, 0);
 });
 
 test('ask defaults to readonly, never implicit write, and explicit write respects active writer', (t) => {
@@ -761,7 +812,7 @@ test('CLI validation, stdin task, and state privacy/corruption errors remain saf
   assert.equal(h.run([]).json.reason, 'missing_command');
   assert.equal(h.run(['nope']).json.reason, 'unknown_command');
   assert.equal(h.run(['run', '--kind', 'pi', '--name', 'Bad Name', '--task', 'x']).json.reason, 'invalid_name');
-  assert.equal(h.run(['run', '--kind', 'codex', '--name', 'x', '--task', 'x']).json.reason, 'unsupported_kind');
+  assert.equal(h.run(['run', '--kind', 'unknown', '--name', 'x', '--task', 'x']).json.reason, 'unsupported_kind');
   assert.equal(h.run(['run', '--kind', 'pi', '--name', 'x', '--task', 'x', '--readonly', '--write']).json.reason, 'conflicting_mode');
   assert.equal(h.run(['run', '--kind', 'pi', '--name', 'x', '--task', 'x', '--timeout', '0']).json.reason, 'invalid_timeout');
   assert.equal(h.run(['run', '--kind', 'pi', '--name', 'x', '--task', 'x', '--bogus']).json.reason, 'unknown_flag');
@@ -873,6 +924,19 @@ test('collect timeout stays bounded even when wait ignores timeout and uses defa
     assert.equal(wait.argv.includes('--until'), false);
     assert.ok(wait.argv.includes('--timeout'));
   }
+});
+
+test('collect bounds slow inspections too and never releases the ambiguous writer', (t) => {
+  const h = makeHarness(t);
+  h.run(['run', '--name', 'slow', '--write', '--task', 'Edit', '--async']);
+  h.patchScenario(s => { s.getDelayMs = 5000; });
+  const started = Date.now();
+  const res = h.run(['collect', 'slow', '--timeout', '0.1']);
+  assert.equal(res.json.status, 'unconfirmed');
+  assert.equal(res.json.reason, 'timeout');
+  assert.ok(Date.now() - started < 4000);
+  assert.equal(h.run(['run', '--name', 'second', '--write', '--task', 'Wait']).json.reason, 'write_in_progress');
+  assert.equal(h.callsOf(['agent', 'prompt']).length, 1);
 });
 
 test('collect cannot re-settle a record while close is closing it', async (t) => {

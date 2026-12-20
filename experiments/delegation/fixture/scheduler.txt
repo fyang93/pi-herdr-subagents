@@ -1,0 +1,4 @@
+Incident SC-82F6. Both server delay and exponential fallback must stay at or below 30,000 milliseconds.
+Keep the fallback at 250 ms times two to the power of the zero-based attempt, with the same ceiling.
+A valid decimal string with hundreds of digits saturates at the ceiling, not at fallback.
+Reported case: attempt=1, header="99" scheduled a retry after 99 seconds.
