@@ -1,6 +1,6 @@
 # Delegation in Herdr
 
-Use from a local Herdr pane. No subagent extension, build, daemon of our own or agent profiles. The launcher prefers Bun; only if absent does it use Node.js 22.19+. Start with a configured Pi, local persistent sessions and Herdr's official Pi integration. Check `herdr integration status`.
+The validated path is local Linux with Herdr 0.9.5, its official Pi integration and Pi 1.10.0. Other platforms and non-Pi readers are experimental. No subagent extension, build, daemon of our own or agent profiles. The launcher prefers Bun; only if absent does it use Node.js 22.19+. Start with a configured Pi and persistent local sessions. Check `herdr integration status`.
 
 ```sh
 skill=/absolute/path/to/skills/herdr-delegation

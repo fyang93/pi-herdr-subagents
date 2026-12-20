@@ -388,7 +388,13 @@ test("follow-up checks the last turn, rotates the receipt and closes only its ow
   writeFileSync(sessionPath("edit"), initial);
   assert.equal(JSON.parse(call("close", second.receipt)).status, "closed");
   assert.equal(JSON.parse(call("run", "--task", "done")).cleanup, "closed");
-  assert.equal(JSON.parse(call("run", "--name", "focused", "--task", "user")).cleanup, "kept");
+  const focused = JSON.parse(call("run", "--name", "focused", "--task", "user"));
+  assert.equal(focused.cleanup, "kept");
+  assert.throws(() => call("close", focused.receipt), (e: unknown) => {
+    const failed = JSON.parse((e as { stdout: string }).stdout);
+    return failed.reason === "close_unconfirmed" && failed.pane === focused.pane;
+  });
+  assert.ok(!readdirSync(dir).includes("closed-" + focused.pane));
 });
 
 test("Pi returns verbatim text without requiring the model to echo transport markers", t => {

@@ -85,11 +85,13 @@ async function verify({ name, anchor, pane, model }: Target, initial?: Session, 
   return { session, focused: current.focused, receipt: [name, 'pi', anchor, digest, suffix].filter(Boolean).join('.') };
 }
 
-
 // Exclusive bind, not a message channel. On Linux the kernel drops the name
 // even on SIGKILL, so a new collector can recover without deleting stale locks.
 async function guardPane(pane: string) {
   const id = createHash('sha256').update(JSON.stringify([env.HERDR_SOCKET_PATH, pane])).digest('hex');
+  if (process.platform !== 'linux') {
+    console.error('Experimental Pi locking outside Linux: a crash can leave the pane busy.');
+  }
   const key = process.platform === 'linux' ? '\0hd-' + id : '/tmp/hd-' + id + '.sock';
   const guard = createServer(socket => socket.destroy());
   try {
