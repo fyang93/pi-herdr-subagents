@@ -12,6 +12,10 @@ type Agent = {
   agent_session?: Session; interactive_ready: boolean; agent_status: string;
 };
 type Pane = { pane_id: string; tab_id?: string; workspace_id?: string };
+type CreatedTab = {
+  tab: { tab_id: string; workspace_id: string; pane_count: number; focused: boolean };
+  root_pane: Pane & { focused: boolean; cwd: string };
+};
 type ProcessInfo = {
   pane_id: string; shell_pid: number; foreground_process_group_id: number;
   foreground_processes: { pid: number; name: string }[];
@@ -178,7 +182,7 @@ async function main() {
     const jobs = receipts.map(receipt => {
       const [name, , , , id] = receipt.split('.');
       const model = id ? Buffer.from(id, 'base64url').toString() : undefined;
-      return delegate({ ...values, command, kind: 'pi', name, native, model, receipt });
+      return delegate({ ...values, command, kind: 'pi', name, native, model, receipt }, parent);
     });
     return extra.length ? Promise.all(jobs) : jobs[0];
   }
@@ -200,24 +204,30 @@ async function main() {
   const args = kind === 'pi' ? await piArgs(native, model) : [];
   const jobs = tasks.map(task => delegate({
     ...values, command, kind, model, task, name: values.name ?? 'hd-' + randomBytes(6).toString('hex'), native: args,
-  }));
+  }, parent));
   return batch ? Promise.all(jobs) : jobs[0];
 }
 
-async function delegate(job: Job) {
+async function delegate(job: Job, parent: Pane) {
   const { kind, name, command, model, task } = job;
   let pane: string | undefined, receipt = job.receipt;
   let release: (() => void) | undefined;
-  const split = async (...options: string[]) => {
-    const result = await herdr<{ pane: Pane }>('pane', 'split', '--current', '--direction', 'right', '--cwd', cwd, '--no-focus', ...options);
-    pane = result.pane.pane_id;
-    check(pane && pane !== env.HERDR_PANE_ID, 'invalid_split');
+  const newTab = async (...options: string[]) => {
+    check(parent.workspace_id && parent.tab_id, 'wrong_parent');
+    const label = kind === 'pi' ? name : kind + '-' + name.slice(-4);
+    const { tab, root_pane: root } = await herdr<CreatedTab>('tab', 'create', '--workspace', parent.workspace_id,
+      '--no-focus', '--label', label, '--cwd', cwd, ...options);
+    check(tab?.tab_id && tab.tab_id !== parent.tab_id && tab.workspace_id === parent.workspace_id &&
+      tab.pane_count === 1 && tab.focused === false && root?.tab_id === tab.tab_id &&
+      root.workspace_id === parent.workspace_id && root.focused === false && root.cwd === cwd &&
+      root.pane_id && root.pane_id !== parent.pane_id, 'invalid_tab');
+    pane = root.pane_id;
     return pane;
   };
   try {
     if (kind !== 'pi') {
       const { native } = await import('./native.mts');
-      return await native({ kind, model, task: task! }, split, herdr);
+      return await native({ kind, model, task: task! }, newTab, herdr);
     }
 
     let target: Target;
@@ -246,7 +256,7 @@ async function delegate(job: Job) {
       }
       result = await collect();
     } else {
-      pane = await split();
+      pane = await newTab();
       release = await guardPane(pane);
       const start = await agent('start', name, '--kind', 'pi', '--pane', pane, ...job.native);
       check(start.name === name && start.agent === 'pi' && start.pane_id === pane && start.cwd === cwd, 'startup_unconfirmed');
@@ -288,6 +298,7 @@ async function delegate(job: Job) {
     let cleanup = 'kept';
     if (!job.keep && canClose) {
       try {
+        // Close only our root pane: the user may have added another pane to this tab.
         await herdr('pane', 'close', pane);
         cleanup = 'closed';
       } catch { cleanup = 'unconfirmed'; }

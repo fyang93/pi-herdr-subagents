@@ -1,4 +1,4 @@
-// One-shot harnesses run in the split, not in the caller's pane. The shell only
+// One-shot harnesses run in their own tab, not in the caller's pane. The shell only
 // sees a fixed bootstrap; prompts travel through a private file and then stdin.
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
@@ -108,7 +108,7 @@ async function launch({ kind, task, model, deadline, owner }: Job & { deadline: 
   }
   requireData(kind === 'agy');
   // Unlike the other CLIs, agy 1.6 takes the prompt as the value of --print.
-  // Check in the split, without initiating an interactive login.
+  // Check in the new tab, without initiating an interactive login.
   await invoke(kind, ['login', '--status']).catch(() => { throw new Error('agy_auth_unconfirmed'); });
   const log = join(dir, 'agy.log');
   const raw = await invoke(kind, ['--no-server', '--log-file', log, '--disable-slash-commands',
@@ -165,10 +165,10 @@ export async function inPane() {
   }
 }
 
-export async function native(job: Job, split: (...env: string[]) => Promise<string>, herdr: Herdr) {
+export async function native(job: Job, newTab: (...env: string[]) => Promise<string>, herdr: Herdr) {
   const dir = mkdtempSync('/tmp/herdr-job-');
   try {
-    const pane = await split('--env', 'HD_ENTRY=' + join(import.meta.dirname, 'herdr-delegate'), '--env', 'HD_JOB=' + dir);
+    const pane = await newTab('--env', 'HD_ENTRY=' + join(import.meta.dirname, 'herdr-delegate'), '--env', 'HD_JOB=' + dir);
     const deadline = Date.now() + 120000;
     const request = { ...job, pane, cwd: process.cwd(), socket: process.env.HERDR_SOCKET_PATH, deadline, owner: process.pid };
     writeFileSync(join(dir, 'request'), JSON.stringify(request), { flag: 'wx', mode: 0o600 });

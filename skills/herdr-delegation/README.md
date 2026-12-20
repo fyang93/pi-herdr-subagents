@@ -17,7 +17,7 @@ The complete skill directory is portable. To enable discovery by compatible host
 
 ## Pi jobs
 
-Each job starts in a new unfocused pane. Batch tasks share launch options and results follow input order. After `--`, Pi accepts tools, thinking, prompt and selected discovery options; use the wrapper's `--model` for model selection. Keep Herdr integration and persistence enabled.
+Each new agent gets a separate background tab in the parent's workspace. Existing tabs keep their layout and focus. Follow-ups reuse the same agent. Cleanup targets only the agent's pane, not other panes you add to its tab. Batch tasks share launch options and results follow input order. After `--`, Pi accepts tools, thinking, prompt and selected discovery options; use the wrapper's `--model` for model selection. Keep Herdr integration and persistence enabled.
 
 - For long jobs use `run --async`, `batch --async` or `ask RECEIPT --task TEXT --async`, then `collect RECEIPT ...` in the same parent pane and project directory. No callback. `pending` lists live Pi receipt hints, including kept jobs, after a lost response. Pane metadata never authorizes an operation. `receipt_damaged` identifies a pane with an incomplete hint; valid siblings are still listed. An empty list does not prove nothing was sent: closing a pane or overwriting its metadata can lose the hint.
 - Confirmed, unfocused Pi panes close after collection unless you specify `--keep`. Follow up using `ask RECEIPT --task TEXT [--keep]` or `close RECEIPT`. A follow-up supersedes the previous receipt. Finish old jobs with the version that issued their receipts.
@@ -40,7 +40,7 @@ Replace example IDs. No configuration means only Pi on its native default. A pro
 
 ## Experimental targets (opt-in)
 
-Use `hd run --kind codex --task 'Inspect tests'` only if enabled. All non-Pi readers are experimental; pin and check the CLI version before relying on them. Non-Pi built-ins support synchronous run/batch, not Pi options or follow-ups. A fixed bootstrap runs the native CLI inside a new pane, which exits with the job. Machine output identifies the fresh session; text is read from its persistent records, never from the screen. Missing confirmation is not success.
+Use `hd run --kind codex --task 'Inspect tests'` only if enabled. All non-Pi readers are experimental; pin and check the CLI version before relying on them. Non-Pi built-ins support synchronous run/batch, not Pi options or follow-ups. A fixed bootstrap runs the native CLI in the new tab’s root pane, which exits with the job. Machine output identifies the fresh session; text is read from its persistent records, never from the screen. Missing confirmation is not success.
 
 | Target | Reply source |
 |---|---|
