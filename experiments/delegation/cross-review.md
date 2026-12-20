@@ -1,5 +1,13 @@
 # 架构交叉评估与复核
 
+## 第 10 轮：Skill 每个新代理独占一个后台 Tab
+
+Gemini 复核 [ee89749](https://github.com/fyang93/pi-herdr-subagents/commit/ee897495b343100d492f8e13cb0fcedf0911305d) 后同意按原范围发布：受信任的本机 Linux + Herdr + 官方 Pi 集成可用于日常开发；非 Pi 仍为需授权的实验性同步适配器。本轮只改 Skill，不改原扩展。Gemini 指出的标签生成规则和 `bad-tab` 测试与源码一致，以下实验由本地执行。
+
+- Herdr 0.9.5、真实 CLI、模拟模型：Pi 双任务各占一个后台 Tab，父 Tab 未分屏。两份回执均能找回，追问复用原 Tab。用户切去另一工作区后，代理仍在调用方工作区创建，不抢焦点。聚焦代理时收取保留其窗格；清理代理时，用户在同一 Tab 新增的窗格仍在。
+- Claude Code、Codex、OpenCode 和 Antigravity 各两个并发任务：观察到 9 个 Tab（含父级），每个仅一个窗格，父级保持焦点；8 份回复与任务匹配，结束后只余父 Tab。布局相关测试改前 4 项失败，改后全部通过；Node 263/263、Bun 38/38。
+- 非阻断限制：若 Herdr 已创建 Tab 却返回不一致的身份信息，脚本报告 `invalid_tab`，不派发、不根据未核实的 ID 关闭 Tab，因此可能留空。Gemini 建议附上返回的 Tab ID 供诊断；本次保留原错误格式，避免把未核实的 ID 当成清理依据。
+
 ## 第 7–9 轮：原生 CLI 适配器
 
 Gemini 复核 [83d7eee](https://github.com/fyang93/pi-herdr-subagents/commit/83d7eee4558b44a8cddb462c4cb153add1e37386) 及修复后的 [43c3f87](https://github.com/fyang93/pi-herdr-subagents/commit/43c3f8756681fb70cf8df2bef7e6c0be9da4db24)，双方同意**有条件通过**：受信任的本地 Linux、Herdr、官方 Pi 集成可用于日常开发。四个非 Pi 适配器只按显式授权、实验性、同步单次调用提供。没有改变默认配置或宣称全部线上通过。Gemini 根据 GitHub 源码和我们提供的测试数据评审，并未亲自运行测试。
