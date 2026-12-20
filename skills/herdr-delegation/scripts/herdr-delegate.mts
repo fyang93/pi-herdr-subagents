@@ -1,5 +1,7 @@
 import { execFile } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
+import { once } from 'node:events';
+import { createServer } from 'node:net';
 import { parseArgs, promisify } from 'node:util';
 import { authorize, configuration, nativeTargets, resourceHelp } from './config.mts';
 import { piAnchor, piPath, piReply } from './pi-reply.mts';
@@ -84,6 +86,21 @@ async function verify({ name, anchor, pane, model }: Target, initial?: Session, 
 }
 
 
+// Exclusive bind, not a message channel. On Linux the kernel drops the name
+// even on SIGKILL, so a new collector can recover without deleting stale locks.
+async function guardPane(pane: string) {
+  const id = createHash('sha256').update(JSON.stringify([env.HERDR_SOCKET_PATH, pane])).digest('hex');
+  const key = process.platform === 'linux' ? '\0hd-' + id : '/tmp/hd-' + id + '.sock';
+  const guard = createServer(socket => socket.destroy());
+  try {
+    guard.listen(key);
+    await once(guard, 'listening');
+  } catch (error) {
+    throw new Error((error as NodeJS.ErrnoException).code === 'EADDRINUSE' ? 'pane_busy' : 'guard_unavailable');
+  }
+  return () => guard.close();
+}
+
 async function piArgs(args: string[], model?: string) {
   // Don't let a second parser override model selection or resume an unrelated session.
   const options = args.slice(1);
@@ -138,12 +155,16 @@ async function main() {
     type Listed = Pane & { cwd: string; agent?: string; tokens?: Record<string, string> };
     const { panes } = await herdr<{ panes: Listed[] }>('pane', 'list');
     // Display metadata is a recovery hint only. collect/ask/close revalidate every binding.
-    return panes.flatMap(p => {
+    return panes.flatMap<unknown>(p => {
       if (p.cwd !== cwd || p.agent !== 'pi' || p.tokens?.hd_parent !== parent.pane_id) return [];
       const size = Number(p.tokens.hd_size);
-      if (!Number.isInteger(size) || size < 1 || size > 512) return [];
-      const receipt = Array.from({ length: Math.ceil(size / 64) }, (_, i) => p.tokens?.['hd_part' + i]).join('');
-      return receipt.length === size && receiptPattern.test(receipt) ? [{ pane: p.pane_id, receipt }] : [];
+      if (Number.isInteger(size) && size > 0 && size <= 512) {
+        const parts = Array.from({ length: Math.ceil(size / 64) }, (_, i) => p.tokens?.['hd_part' + i]);
+        const receipt = parts.join('');
+        if (parts.every((s, i) => s?.length === Math.min(64, size - i * 64)) &&
+          receiptPattern.test(receipt)) return [{ pane: p.pane_id, receipt }];
+      }
+      return [failure(new Error('receipt_damaged'), { pane: p.pane_id })];
     });
   }
   if (['collect', 'ask', 'close'].includes(command)) {
@@ -179,6 +200,7 @@ async function main() {
 async function delegate(job: Job) {
   const { kind, name, command, model, task } = job;
   let pane: string | undefined, receipt = job.receipt;
+  let release: (() => void) | undefined;
   const split = async (...options: string[]) => {
     const result = await herdr<{ pane: Pane }>('pane', 'split', '--current', '--direction', 'right', '--cwd', cwd, '--no-focus', ...options);
     pane = result.pane.pane_id;
@@ -208,6 +230,7 @@ async function delegate(job: Job) {
     let result: string;
     if (receipt) {
       pane = (await agent('get', name)).pane_id;
+      release = await guardPane(pane);
       target = { pane, name, anchor: receipt.split('.')[2], model };
       if (command === 'collect') {
         // Do not spend the caller's wait budget on another parent's or a recycled name.
@@ -217,6 +240,7 @@ async function delegate(job: Job) {
       result = await collect();
     } else {
       pane = await split();
+      release = await guardPane(pane);
       const start = await agent('start', name, '--kind', 'pi', '--pane', pane, ...job.native);
       check(start.name === name && start.agent === 'pi' && start.pane_id === pane && start.cwd === cwd, 'startup_unconfirmed');
       check(start.agent_session?.value, 'pi_session_required');
@@ -268,6 +292,8 @@ async function delegate(job: Job) {
     return { status: 'result_candidate', receipt, pane, cleanup, result: result! };
   } catch (error) {
     return failure(error, { pane, receipt });
+  } finally {
+    release?.();
   }
 }
 

@@ -19,8 +19,10 @@ The complete skill directory is portable. To enable discovery by compatible host
 
 Each job starts in a new unfocused pane. Batch tasks share launch options and results follow input order. After `--`, Pi accepts tools, thinking, prompt and selected discovery options; use the wrapper's `--model` for model selection. Keep Herdr integration and persistence enabled.
 
-- For long jobs use `run --async`, `batch --async` or `ask RECEIPT --task TEXT --async`, then `collect RECEIPT ...` in the same parent pane and project directory. No callback. `pending` lists live Pi receipt hints, including kept jobs, after a lost response. Pane metadata never authorizes an operation. An empty list does not prove nothing was sent: closing a pane or overwriting its metadata can lose the hint.
+- For long jobs use `run --async`, `batch --async` or `ask RECEIPT --task TEXT --async`, then `collect RECEIPT ...` in the same parent pane and project directory. No callback. `pending` lists live Pi receipt hints, including kept jobs, after a lost response. Pane metadata never authorizes an operation. `receipt_damaged` identifies a pane with an incomplete hint; valid siblings are still listed. An empty list does not prove nothing was sent: closing a pane or overwriting its metadata can lose the hint.
 - Confirmed, unfocused Pi panes close after collection unless you specify `--keep`. Follow up using `ask RECEIPT --task TEXT [--keep]` or `close RECEIPT`. A follow-up supersedes the previous receipt. Finish old jobs with the version that issued their receipts.
+- Overlapping helper operations on one Pi pane return `pane_busy`. On Linux the kernel releases the guard when the caller dies. Other platforms are experimental: a crashed process can leave a filesystem socket. Never force-close to clear a busy or unknown state.
+- Herdr 0.9.5 cannot close conditionally on focus. A focus change between the last check and close can race; use `--keep` if someone may take over.
 - `result_candidate` confirms transport, not correctness. Verify the work. On `unconfirmed` inspect identity, receipt and pane; do not automatically resend, approve dialogs or close uncertain work. A failing batch still returns successful siblings. If cleanup is unconfirmed, the answer and the cleanup status are separate.
 
 ## Permissions by conversation

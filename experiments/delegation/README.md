@@ -2,7 +2,7 @@
 
 研究任务：[40 只美股匿名选股与自发委托测试](stocks.md)。
 
-当前：[Gemini 架构交叉评估与复核](cross-review.md) · [真实项目任务：四个会话读取器的回归测试](session-tests.md) · [Skill 内联、CLI 帮助与分拆参考实测](help.md) · [委托 Skill（默认 Pi）](../../skills/herdr-delegation/README.md) · [Pi 原文收取与对照实验](pi-results.md) · [无预设动态委托与原生参数](dynamic.md) · [旧预设对照实验](profiles.md) · [并行版 E 与原极简 CLI、单 Pi 的效率对照及试用入口](efficiency.md)。下文保留之前四组实验的原始判断。
+当前：[Pi 生产验收与盲测消融](production.md) · [Gemini 架构交叉评估与复核](cross-review.md) · [真实项目任务：四个会话读取器的回归测试](session-tests.md) · [Skill 内联、CLI 帮助与分拆参考实测](help.md) · [委托 Skill（默认 Pi）](../../skills/herdr-delegation/README.md) · [Pi 原文收取与对照实验](pi-results.md) · [无预设动态委托与原生参数](dynamic.md) · [旧预设对照实验](profiles.md) · [并行版 E 与原极简 CLI、单 Pi 的效率对照及试用入口](efficiency.md)。下文保留之前四组实验的原始判断。
 
 **结论：这个只读调查场景可以直接使用 Herdr，无需自有 CLI。** 原生路径 3/3 成功，但比现有 CLI 多用约 165% 的可见 tokens。希望减少依赖可选 D；在意上下文用量可先用 B。尚不据此替换写入、恢复或自动回调路径。
 

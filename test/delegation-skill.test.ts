@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { once } from "node:events";
+import { setTimeout as sleep } from "node:timers/promises";
+import { execFileSync, spawn } from "node:child_process";
 import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -72,7 +74,7 @@ const agent = { name, agent: "pi", pane_id: pane, cwd: process.cwd(),
   agent_status: "idle", focused: name === "focused", interactive_ready: true };
 let result = { agent };
 switch (group + " " + command) {
-  case "pane current": result = { pane: { pane_id: "w1:p1" } }; break;
+  case "pane current": result = { pane: { pane_id: process.env.HERDR_PANE_ID } }; break;
   case "pane split":
     if (!args.includes("--direction") || !args.includes("--no-focus")) process.exit(2);
     fs.writeFileSync("split-" + pane, JSON.stringify(args));
@@ -107,7 +109,11 @@ switch (group + " " + command) {
     fs.writeFileSync("name-" + pane, name);
     break;
   case "agent get": break;
-  case "agent wait": fs.appendFileSync("waited", name + "\\n"); break;
+  case "agent wait":
+    fs.appendFileSync("waited", name + "\\n");
+    for (let i = 0; i < 250 && fs.existsSync("pause"); i++)
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+    break;
   case "agent prompt": {
     fs.appendFileSync("delivery-attempts", name + "\\n");
     fs.writeFileSync("destination-" + name, args[0]);
@@ -149,7 +155,7 @@ console.log(JSON.stringify({ result }));
   writeFileSync(join(dir, "session"), "one");
   const started = (name: string) => JSON.parse(readFileSync(join(dir, "start-" + name), "utf8")) as string[];
   const sessionPath = (name: string) => join(dir, readFileSync(join(dir, "pane-" + name), "utf8") + "-one.jsonl");
-  return { dir, call, started, sessionPath };
+  return { dir, call, started, sessionPath, env };
 }
 
 test("the launcher prefers Bun but never retries failed work with Node", t => {
@@ -522,6 +528,63 @@ test("async batch receipts are recoverable in the original pane and collectable 
   assert.deepEqual(JSON.parse(call("pending")), []);
   assert.equal(readFileSync(join(dir, "delivery-attempts"), "utf8").trim().split("\n").length, 2);
 });
+
+test("pending reports a damaged live hint without hiding its valid sibling", t => {
+  const { dir, call } = statelessFixture(t);
+  const [a, b] = JSON.parse(call("batch", "one", "two", "--async"));
+  const path = join(dir, "token-" + a.pane);
+  const meta = JSON.parse(readFileSync(path, "utf8"));
+  delete meta.tokens.hd_part0;
+  writeFileSync(path, JSON.stringify(meta));
+  assert.throws(() => call("pending"), (e: unknown) => {
+    const rows = JSON.parse((e as { stdout: string }).stdout);
+    assert.equal(rows.length, 2);
+    assert.ok(rows.some((r: typeof a) => r.pane === a.pane && r.status === "unconfirmed" && !r.receipt));
+    assert.ok(rows.some((r: typeof b) => r.receipt === b.receipt));
+    return true;
+  });
+});
+
+test("another parent or a replacement session cannot collect, ask or close", t => {
+  const { call, env, dir } = statelessFixture(t);
+  const { pane, receipt } = JSON.parse(call("run", "--task", "once", "--keep"));
+  for (const parent of ["w1:p2", "w1:p1"]) {
+    env.HERDR_PANE_ID = parent;
+    if (parent === "w1:p1") writeFileSync(join(dir, "session"), "replacement");
+    else assert.deepEqual(JSON.parse(call("pending")), []);
+    for (const args of [["collect", receipt], ["ask", receipt, "--task", "again"], ["close", receipt]]) {
+      assert.throws(() => call(...args), (e: unknown) => {
+        const r = JSON.parse((e as { stdout: string }).stdout);
+        return r.reason === "identity_changed" && r.pane === pane && r.receipt === receipt;
+      });
+    }
+  }
+  assert.equal(readFileSync(join(dir, "delivery-attempts"), "utf8").trim().split("\n").length, 1);
+  assert.ok(!readdirSync(dir).some(f => f.startsWith("closed-") || f === "waited"));
+});
+
+test("overlapping receipt operations cannot deliver or close; SIGKILL releases the Linux guard",
+  { skip: process.platform !== "linux" }, async t => {
+    const { dir, env, call } = statelessFixture(t);
+    const { receipt } = JSON.parse(call("run", "--task", "once", "--async"));
+    writeFileSync(join(dir, "pause"), "");
+    const owner = spawn(cli, ["collect", receipt], { cwd: dir, env, stdio: "ignore" });
+    const exited = once(owner, "exit");
+    try {
+      for (let i = 0; i < 150 && !readdirSync(dir).includes("waited"); i++) await sleep(20);
+      assert.ok(readdirSync(dir).includes("waited"));
+      for (const args of [["ask", receipt, "--task", "again"], ["close", receipt], ["collect", receipt]]) {
+        assert.throws(() => call(...args), (e: unknown) =>
+          JSON.parse((e as { stdout: string }).stdout).reason === "pane_busy");
+      }
+    } finally {
+      owner.kill("SIGKILL");
+      rmSync(join(dir, "pause"));
+      await exited;
+    }
+    assert.equal(JSON.parse(call("collect", receipt)).result, "once");
+    assert.equal(readFileSync(join(dir, "delivery-attempts"), "utf8").trim().split("\n").length, 1);
+  });
 
 test("a lost acknowledgement leaves a recoverable receipt, never a second delivery", t => {
   const { dir, call } = statelessFixture(t);
