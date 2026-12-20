@@ -11,6 +11,7 @@ import { authorize } from './config.mts';
 import { agy, bounded, claude, codex, opencode, records, requireData } from './transcripts.mts';
 
 const exec = promisify(execFile);
+const safeFailures = new Set(['agy_auth_unconfirmed', 'claude_auth_failed', 'claude_rate_limited']);
 type Job = { kind: string; task: string; model?: string };
 type Herdr = (...args: string[]) => Promise<unknown>;
 const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
@@ -47,10 +48,16 @@ async function launch({ kind, task, model }: Job) {
     const root = process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude');
     const path = join(root, 'projects', process.cwd().replace(/[^a-zA-Z0-9]/g, '-'), session + '.jsonl');
     requireData(!existsSync(path));
-    const reply = JSON.parse(await invoke(kind, ['-p', '--output-format', 'json', '--session-id', session, ...flags], task));
+    const raw = await invoke(kind, ['-p', '--output-format', 'json', '--session-id', session, ...flags], task)
+      .catch(() => undefined);
+    // The CLI exits nonzero for API errors but still records their status. Never return an
+    // answer on a missing acknowledgement, even when the transcript itself is complete.
+    const result = claude(bounded(path), session, task);
+    requireData(raw);
+    const reply = JSON.parse(raw);
     requireData(reply.session_id === session && reply.type === 'result' && reply.subtype === 'success' &&
       !reply.is_error && reply.stop_reason === 'end_turn');
-    return { session, result: claude(bounded(path), session, task) };
+    return { session, result };
   }
   if (kind === 'codex') {
     const events = records(await invoke(kind, ['exec', '--json', ...flags, '-'], task));
@@ -70,11 +77,13 @@ async function launch({ kind, task, model }: Job) {
   }
   requireData(kind === 'agy');
   // Unlike the other CLIs, agy 1.6 takes the prompt as the value of --print.
-  const reply = JSON.parse(await invoke(kind, ['--disable-slash-commands', '--output-format', 'json', ...flags, '--print=' + task]));
-  const session = reply.conversationId ?? reply.conversation_id ?? reply.session_id;
-  requireData(!reply.error && !reply.is_error && typeof session === 'string' && uuid.test(session));
+  const reply = JSON.parse(await invoke(kind, ['--no-server', '--disable-slash-commands', '--print-timeout', '110s',
+    '--output-format', 'json', ...flags, '--print=' + task]));
+  const session = reply.conversation_id;
+  requireData(reply.status === 'SUCCESS' && !reply.finished_reason && !reply.error && !reply.command &&
+    typeof session === 'string' && uuid.test(session));
   const file = join(homedir(), '.gemini/antigravity-cli/brain', session, '.system_generated/logs/transcript_full.jsonl');
-  return { session, result: agy(bounded(file), task) };
+  return { session, result: agy(bounded(file), task, model) };
 }
 
 export async function inPane() {
@@ -91,9 +100,14 @@ export async function inPane() {
   try {
     requireData(authorize(job.kind, job.model) === job.model);
     console.log('Herdr:', job.kind, job.model ?? '(default)', '—', job.pane);
-    reply = await launch(job);
-  } catch {
-    reply = { error: 'native_turn_unconfirmed' };
+    // Check in the actual split; never start an interactive login flow for the user.
+    if (job.kind === 'agy' && !await invoke('agy', ['login', '--status']).then(() => true, () => false)) {
+      reply = { error: 'agy_auth_unconfirmed' };
+    } else {
+      reply = await launch(job);
+    }
+  } catch (error) {
+    reply = { error: error instanceof Error && safeFailures.has(error.message) ? error.message : 'native_turn_unconfirmed' };
   }
   writeFileSync(join(dir, 'pending'), JSON.stringify({ ...reply, pane: job.pane }), { mode: 0o600, flag: 'wx' });
   renameSync(join(dir, 'pending'), join(dir, 'reply'));
@@ -112,8 +126,10 @@ export async function native(job: Job, split: (...env: string[]) => Promise<stri
       if (Date.now() >= end) throw new Error('native_timeout');
       await sleep(100);
     }
-    const { session, result, pane: actual } = JSON.parse(bounded(path));
-    requireData(actual === pane && typeof session === 'string' && session && typeof result === 'string' && result.trim());
+    const { session, result, error, pane: actual } = JSON.parse(bounded(path));
+    requireData(actual === pane);
+    if (safeFailures.has(error)) throw new Error(error);
+    requireData(!error && typeof session === 'string' && session && typeof result === 'string' && result.trim());
     return { status: 'result_candidate' as const, pane, kind: job.kind, session, result };
   } finally {
     rmSync(dir, { recursive: true, force: true });

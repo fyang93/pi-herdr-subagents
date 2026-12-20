@@ -192,6 +192,11 @@ async function main() {
   const model = authorize(kind, values.model);
   check(kind === 'pi' || nativeTargets.has(kind), 'native_only');
   check(kind === 'pi' || (!native.length && !values.keep && !values.async && values.name === undefined), 'sync_only');
+  if (kind === 'opencode' && tasks.length > 1) {
+    // OpenCode 1.19 races on first-run SQLite initialization. Do it once before any prompt.
+    await exec('opencode', ['db', 'path', '--pure'], { timeout: 15000 })
+      .catch(() => { throw new Error('opencode_db_unconfirmed'); });
+  }
   const args = kind === 'pi' ? await piArgs(native, model) : [];
   const jobs = tasks.map(task => delegate({
     ...values, command, kind, model, task, name: values.name ?? 'hd-' + randomBytes(6).toString('hex'), native: args,

@@ -48,8 +48,12 @@ Use `hd run --kind codex --task 'Inspect tests'` only if enabled. All non-Pi rea
 | Claude Code | Fresh session UUID and project JSONL |
 | Codex | Thread ID and corresponding local rollout |
 | OpenCode | Session ID and native export from its database |
-| agy (experimental) | Conversation ID and matching transcript |
+| Antigravity CLI (`agy`) | `conversation_id` and matching `transcript_full.jsonl` |
 
-Local checks used real Herdr and real CLIs with a mock provider for Pi, Claude, Codex and OpenCode, including Pi → Codex and OpenCode → Pi. agy has synthetic tests only; its authenticated path is unverified. Session layouts vary by version. The 8 MiB read limit can reject large turns or transcripts. Other authorized harnesses have [native guidance](references/native.md), not a generic command runner.
+For Google use `hd run --kind agy --task 'Inspect tests'` after authorizing `agy`, not `gemini`. The helper checks `agy login --status` without starting login. An explicit model must match the ID persisted by Antigravity. OpenCode batches initialize the native database once before dispatch to avoid a first-run SQLite lock.
+
+Checks used real Herdr and CLIs. With mock providers, Claude Code, Codex, OpenCode and Antigravity each ran two simultaneous tasks in three fresh environments (24/24 matched, only the parent pane remained). Separate live single-turn checks returned the expected native-session answers for Codex 0.178.0, OpenCode 1.19.6 and Antigravity CLI 1.6.1. Claude Code correctly reported an authentication failure on 2.1.351 and a weekly limit on 2.1.353 after reauthentication. A completed 2.1.334 session passed offline replay; a successful live Claude answer is still unverified. The helper distinguishes a recorded Claude 401 (`claude_auth_failed`) from a 429 (`claude_rate_limited`) without exposing provider messages.
+
+These checks do not validate long-running agent work or every provider. Session layouts vary by version. The 8 MiB read limit can reject large turns or transcripts. Other authorized harnesses have [native guidance](references/native.md), not a generic command runner.
 
 [Evaluation](../../experiments/delegation/README.md) · [Archived stateful helper](../../experiments/delegation/stateful/herdr-delegation/README.md)

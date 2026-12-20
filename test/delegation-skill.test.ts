@@ -298,9 +298,14 @@ test("OpenCode launches only in a new Herdr pane; only the native session export
   writeFileSync(join(dir, "opencode"), `#!${process.execPath}
 const fs = require("node:fs"), args = process.argv.slice(2);
 const pane = process.env.HERDR_PANE_ID;
-if (!pane || pane === "w1:p1") process.exit(2);
+if (args[0] !== "db" && (!pane || pane === "w1:p1")) process.exit(2);
 const sessionID = "ses_" + pane.replace(":", "_");
+if (args.join(" ") === "db path --pure") {
+  fs.appendFileSync("db-init", "init\\n");
+  process.exit(0);
+}
 if (args[0] === "run") {
+  if (!fs.existsSync("db-init")) process.exit(3);
   const task = fs.readFileSync(0, "utf8");
   fs.writeFileSync(sessionID, JSON.stringify({ task, args }), { flag: "wx" });
   console.log(JSON.stringify({type:"text",sessionID,part:{ text:"NOT THE ANSWER" }}));
@@ -326,6 +331,7 @@ if (args[0] === "run") {
   const jobs = JSON.parse(call("batch", "A", "B $(touch unsafe)", ...options));
   assert.deepEqual(jobs.map((r: {result:string}) => r.result), ["Reply: A", "Reply: B $(touch unsafe)"]);
   assert.notEqual(jobs[0].pane, jobs[1].pane);
+  assert.equal(readFileSync(join(dir, "db-init"), "utf8"), "init\n");
   for (const job of jobs) {
     const { args } = JSON.parse(readFileSync(join(dir, job.session), "utf8"));
     assert.deepEqual(args, ["run", "--pure", "--format", "json", "--title", "Herdr", "--model", "test/demo"]);
@@ -337,6 +343,34 @@ if (args[0] === "run") {
   assert.ok(!readdirSync(dir).includes("unsafe"));
 });
 
+test("Claude API failures return a safe reason from this launch, never the provider's private error text", t => {
+  const { dir, call } = statelessFixture(t);
+  const [global] = configFiles(dir);
+  writeFileSync(global, JSON.stringify({ harnesses: { claude: {} } }));
+  writeFileSync(join(dir, "claude"), `#!${process.execPath}
+const fs = require("node:fs"), path = require("node:path"), cwd = process.cwd();
+const sessionId = process.argv[process.argv.indexOf("--session-id")+1];
+const task = fs.readFileSync(0, "utf8");
+const folder = path.join(process.env.HOME, ".claude", "projects", cwd.replace(/[^a-zA-Z0-9]/g, "-"));
+fs.mkdirSync(folder, { recursive: true });
+const rows = [
+  { type:"user", sessionId, cwd, uuid:"u", parentUuid:null, message:{content:task} },
+  { type:"assistant", sessionId:task==="foreign"?"other":sessionId, cwd, uuid:"a", parentUuid:"u",
+    isApiErrorMessage:true, apiErrorStatus:task==="quota"?429:401, message:{role:"assistant",content:"secret"} },
+];
+fs.writeFileSync(path.join(folder, sessionId+".jsonl"), rows.map(r=>JSON.stringify(r)).join("\\n")+"\\n");
+console.error("secret"); process.exit(1);
+`, { mode: 0o700 });
+  for (const [task, reason] of [["expired", "claude_auth_failed"], ["quota", "claude_rate_limited"], ["foreign", "session_unconfirmed"]]) {
+    assert.throws(() => call("run", "--kind", "claude", "--task", task), (e: unknown) => {
+      const { stdout, stderr } = e as { stdout: string; stderr: string };
+      assert.doesNotMatch(stdout + stderr, /secret/);
+      const row = JSON.parse(stdout);
+      return row.reason === reason && row.status === "unconfirmed" && !row.result;
+    });
+  }
+});
+
 test("agy gets one literal --print value and needs a matching persistent transcript, not stdout", t => {
   const { dir, call } = statelessFixture(t);
   const [global] = configFiles(dir);
@@ -344,6 +378,8 @@ test("agy gets one literal --print value and needs a matching persistent transcr
   writeFileSync(join(dir, "agy"), `#!${process.execPath}
 const fs = require("node:fs"), path = require("node:path");
 const args = process.argv.slice(2);
+if (args.join(" ") === "login --status") process.exit(fs.existsSync("signed-out") ? 1 : 0);
+if (!args.includes("--disable-slash-commands") || !args.includes("--no-server")) process.exit(2);
 const id = require("node:crypto").randomUUID();
 const value = args.at(-1);
 if (!value.startsWith("--print=") || process.env.HERDR_PANE_ID === "w1:p1") process.exit(1);
@@ -352,20 +388,26 @@ const folder = path.join(process.env.HOME, ".gemini/antigravity-cli/brain", id, 
 if (task !== "missing") {
   fs.mkdirSync(folder, {recursive:true});
   const records = [
-    {type:"USER_INPUT",content:task,status:"DONE",step_index:0},
+    {type:"USER_INPUT",source:"USER_EXPLICIT",content:"<USER_REQUEST>\\n"+task+"\\n</USER_REQUEST>\\n<ADDITIONAL_METADATA>\\nclock\\n</ADDITIONAL_METADATA>\\n<USER_SETTINGS_CHANGE>\\nmodel\\n</USER_SETTINGS_CHANGE>",status:"DONE",step_index:0},
     {type:"PLANNER_RESPONSE",source:"MODEL",status:"DONE",content:"actual " + task,step_index:1},
   ];
   fs.writeFileSync(path.join(folder, "transcript_full.jsonl"), records.map(r => JSON.stringify(r)).join("\\n") + "\\n");
 }
-console.log(JSON.stringify({session_id:id,result:"not a transcript"}));
+console.log(JSON.stringify({conversation_id:id,status:task==="failed"?"ERROR":"SUCCESS",
+  finished_reason:task==="cut"?"print_timeout":undefined,response:"not a transcript"}));
 `, { mode: 0o700 });
   assert.throws(() => call("run", "--task", "disallowed default"));
   const task = "first\n--flag; $(touch unsafe)";
   assert.equal(JSON.parse(call("run", "--kind", "agy", "--task", task)).result, "actual " + task);
-  assert.throws(() => call("run", "--kind", "agy", "--task", "missing"), (e: unknown) => {
-    const reply = JSON.parse((e as {stdout:string}).stdout);
-    return reply.status === "unconfirmed" && !reply.result;
-  });
+  for (const problem of ["missing", "failed", "cut"]) {
+    assert.throws(() => call("run", "--kind", "agy", "--task", problem), (e: unknown) => {
+      const reply = JSON.parse((e as {stdout:string}).stdout);
+      return reply.status === "unconfirmed" && !reply.result;
+    });
+  }
+  writeFileSync(join(dir, "signed-out"), "");
+  assert.throws(() => call("run", "--kind", "agy", "--task", task), (e: unknown) =>
+    JSON.parse((e as {stdout:string}).stdout).reason === "agy_auth_unconfirmed");
   assert.ok(!readdirSync(dir).includes("unsafe"));
 });
 
