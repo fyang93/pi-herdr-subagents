@@ -142,7 +142,7 @@ switch (group + " " + command) {
       }
     } else if (args[1].endsWith("second")) fs.writeFileSync("second-started", "");
     else if (args[1].endsWith("timeout")) process.exit(1);
-    const answer = args[1].split("\\n").slice(1).join("\\n");
+    const answer = args[1];
     const lines = [
       { type: "session", id: "file" },
       { type: "message", id: "u", parentId: null, message: { role: "user", content: [{ type: "text", text: args[1] }] } },
@@ -202,7 +202,7 @@ test("no implicit profiles: the task is the only context and no launch options a
   assert.equal(receipt.split(".")[1], "pi");
   assert.deepEqual(started("review").slice(5), []);
   const prompt = readFileSync(join(dir, "prompt-review"), "utf8");
-  assert.ok(prompt.endsWith(task));
+  assert.equal(prompt, task);
   assert.doesNotMatch(prompt, /Unrequested instructions|Role context|BEGIN-|END-|HANDOFF/);
 });
 
@@ -338,7 +338,8 @@ if (args[0] === "run") {
   for (const flags of [["--async"], ["--", "--auto"], ["--name", "reuse"], ["--keep"]]) {
     assert.throws(() => call("run", "--task", "A", ...options, ...flags));
   }
-  const jobs = JSON.parse(call("batch", "A", "B $(touch unsafe)", ...options));
+  const jobs = JSON.parse(call("batch", "--label", "解析输入", "A", "--label", "Check output", "B $(touch unsafe)", ...options));
+  assert.deepEqual(jobs.map((job: {pane:string}) => tabTitle(dir, job.pane)), ["解析输入", "Check output"]);
   assert.deepEqual(jobs.map((r: {result:string}) => r.result), ["Reply: A", "Reply: B $(touch unsafe)"]);
   assert.notEqual(jobs[0].pane, jobs[1].pane);
   assert.equal(readFileSync(join(dir, "db-init"), "utf8"), "init\n");
@@ -481,6 +482,7 @@ test("follow-up checks the last turn, rotates the receipt and closes only its ow
   assert.doesNotMatch(readFileSync(join(dir, "prompt-edit"), "utf8"), /Read-only|no changes|no delegation/);
   const second = JSON.parse(call("ask", first.receipt, "--task", "check diff", "--keep"));
   assert.equal(second.result, "check diff");
+  assert.equal(readFileSync(join(dir, "prompt-edit"), "utf8"), "check diff");
   assert.equal(first.pane, second.pane);
   assert.notEqual(first.receipt, second.receipt);
   assert.throws(() => call("close", first.receipt));
@@ -517,7 +519,7 @@ test("Pi returns verbatim text without requiring the model to echo transport mar
     return JSON.parse(stdout).status === "unconfirmed";
   });
   for (const changed of [
-    data.trimEnd(), data + '{"secret":\n', data.replace("Delegated task:", "Different:"),
+    data.trimEnd(), data + '{"secret":\n', data.replace("if ready:", "if changed:"),
     data.replace('"parentId":"u"', '"parentId":"wrong"'),
     data.replace('"type":"text","text":"  if', '"type":"toolCall","text":"  if'),
     data + '{"type":"message","parentId":"a","id":"next","message":{"role":"user","content":"secret"}}\n',
@@ -603,6 +605,50 @@ test("async submission waits for work to start before returning a collectable re
     JSON.parse((error as { stdout: string }).stdout).reason === "identity_changed");
 });
 
+function tabTitle(dir: string, pane: string) {
+  const args: string[] = JSON.parse(readFileSync(join(dir, "tab-" + pane), "utf8"));
+  return args[args.indexOf("--label") + 1];
+}
+
+test("public tab titles never replace Pi identity or appear in prompts and receipts", t => {
+  const { dir, call } = statelessFixture(t);
+  const label = "查登录超时";
+  const jobs = JSON.parse(call("batch", "--label", label, "A", "--label", label, "B", "--async"));
+  assert.notEqual(jobs[0].receipt.split(".")[0], jobs[1].receipt.split(".")[0]);
+  for (const job of jobs) {
+    assert.equal(tabTitle(dir, job.pane), label);
+    assert.match(job.receipt, /^hd-[a-f0-9]{12}\.pi\./);
+  }
+  assert.doesNotMatch(call("pending"), /查登录超时/);
+  const collected = JSON.parse(call("collect", jobs[0].receipt, jobs[1].receipt));
+  assert.deepEqual(collected.map((j: {result:string}) => j.result), ["A", "B"]);
+  const single = JSON.parse(call("run", "--name", "review", "--label", "检查权限", "--task", "private"));
+  assert.equal(tabTitle(dir, single.pane), "检查权限");
+  assert.match(single.receipt, /^review\.pi\./);
+});
+
+test("reject missing, extra or unsafe tab titles before creating any tab", t => {
+  const { dir, call } = statelessFixture(t);
+  for (const args of [
+    ["batch", "--label", "only one", "A", "B"],
+    ["run", "--task", "A", "--label", "a", "--label", "b"],
+    ...[" ", "two\nlines", "escape\x1b", "\u202ehidden", "a".repeat(49)].map(s => ["run", "--task", "A", "--label", s]),
+  ]) assert.throws(() => call(...args), (e: unknown) => JSON.parse((e as {stdout:string}).stdout).reason === "invalid_label");
+  assert.ok(!readdirSync(dir).some(f => f.startsWith("tab-")));
+});
+
+test("Pi protects command-like prompts on launch and follow-up, not ordinary text", t => {
+  const { call } = statelessFixture(t);
+  const inputs = ["!echo test", "   !!pwd", "\n/name test", "--help", "Check\n!example"];
+  const jobs = JSON.parse(call("batch", ...inputs.slice(0, 3), inputs[4]));
+  assert.deepEqual(jobs.map((j: {result:string}) => j.result), [
+    "Task: !echo test", "Task:    !!pwd", "Task: \n/name test", inputs[4],
+  ]);
+  const first = JSON.parse(call("run", "--task=" + inputs[3], "--keep"));
+  assert.equal(first.result, "Task: --help");
+  assert.equal(JSON.parse(call("ask", first.receipt, "--task", " /clear")).result, "Task:  /clear");
+});
+
 test("new agents get dedicated background tabs; follow-ups reuse the same root pane", t => {
   const { dir, call } = statelessFixture(t);
   const job = JSON.parse(call("run", "--task", "private task", "--name", "review", "--keep"));
@@ -640,7 +686,7 @@ test("parallel skill loads and dispatches distinct tasks concurrently in argumen
   const { dir, call } = statelessFixture(t);
   const [first, second] = JSON.parse(call("batch", "first", "second"));
   assert.notEqual(first.pane, second.pane);
-  for (const job of [first, second]) assert.ok(existsSync(join(dir, "tab-" + job.pane)));
+  assert.deepEqual([tabTitle(dir, first.pane), tabTitle(dir, second.pane)], ["pi-1", "pi-2"]);
   assert.equal(first.result, "first");
   assert.equal(second.result, "second");
   assert.notEqual(first.receipt.split(".")[0], second.receipt.split(".")[0]);

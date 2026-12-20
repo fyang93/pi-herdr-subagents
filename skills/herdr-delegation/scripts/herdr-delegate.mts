@@ -23,16 +23,17 @@ type ProcessInfo = {
 
 type Target = { name: string; anchor: string; pane: string; model?: string };
 type Job = {
-  command: string; name: string; task?: string; receipt?: string; kind: string;
+  command: string; name: string; title?: string; task?: string; receipt?: string; kind: string;
   model?: string; native: string[]; keep?: boolean; async?: boolean;
 };
 
 const exec = promisify(execFile);
 const receiptPattern = /^[a-z][a-z0-9_-]{0,31}\.pi\.p\d{1,16}-[a-f0-9]{24}\.[a-f0-9]{24}(?:\.[\w-]{1,342})?$/;
-const help = `From the project inside local Herdr:
-  batch TASK [TASK ...]   (parallel, shared options, input order)
-  run --task TEXT
-Pi default. Pi options: --name NAME (run), --async (run/batch/ask), --keep, -- PI_ARGS...
+const launchHelp = `From the project inside local Herdr:
+  batch --label TITLE TASK [--label TITLE TASK ...]   (parallel, input order)
+  run --label TITLE --task TEXT
+Give each task a short public tab title (no secrets). Use one --label per task or omit all.`;
+const help = `Pi default. Pi options: --name NAME (run), --async (run/batch/ask), --keep, -- PI_ARGS...
   collect RECEIPT [RECEIPT ...] [--keep]
   pending   (recover live Pi receipts after interruption)
   ask RECEIPT --task TEXT [--async|--keep]
@@ -136,7 +137,7 @@ async function main() {
     const { harnesses, pending } = configuration();
     if (pending) return 'Project configuration requires approval. See references/configure.md.';
     const usage = Object.hasOwn(harnesses, 'pi') ? help : 'Pi disabled. Select an enabled target for run --task TEXT or batch TASK...';
-    return usage + resourceHelp(harnesses);
+    return launchHelp + '\n' + usage + resourceHelp(harnesses);
   }
   const boundary = argv.indexOf('--');
   const native = boundary < 0 ? [] : argv.splice(boundary);
@@ -144,7 +145,7 @@ async function main() {
   const { positionals: [command, token, ...extra], values } = parseArgs({
     args: argv, allowPositionals: true, options: {
       task: { type: 'string' }, name: { type: 'string' }, async: { type: 'boolean' }, keep: { type: 'boolean' },
-      kind: { type: 'string' }, model: { type: 'string' },
+      kind: { type: 'string' }, model: { type: 'string' }, label: { type: 'string', multiple: true },
     },
   });
   check(['batch', 'run', 'collect', 'ask', 'close', 'pending'].includes(command), 'invalid_command');
@@ -192,6 +193,10 @@ async function main() {
   else check(token === undefined && values.task?.trim() &&
     (values.name === undefined || /^[a-z][a-z0-9_-]{0,31}$/.test(values.name)), 'invalid_run');
 
+  // Labels are public UI, never identity or excerpts of private task text.
+  const titles = values.label?.map(s => s.trim());
+  check(!titles || (titles.length === tasks.length && titles.every(s =>
+    s && !s.startsWith('-') && [...s].length <= 48 && !/[\p{Cc}\p{Bidi_Control}\p{Zl}\p{Zp}]/u.test(s))), 'invalid_label');
   const kind = values.kind ?? 'pi';
   const model = authorize(kind, values.model);
   check(kind === 'pi' || nativeTargets.has(kind), 'native_only');
@@ -202,7 +207,8 @@ async function main() {
       .catch(() => { throw new Error('opencode_db_unconfirmed'); });
   }
   const args = kind === 'pi' ? await piArgs(native, model) : [];
-  const jobs = tasks.map(task => delegate({
+  const jobs = tasks.map((task, i) => delegate({
+    title: titles?.[i] ?? values.name ?? (batch ? kind + '-' + (i + 1) : kind),
     ...values, command, kind, model, task, name: values.name ?? 'hd-' + randomBytes(6).toString('hex'), native: args,
   }, parent));
   return batch ? Promise.all(jobs) : jobs[0];
@@ -214,9 +220,9 @@ async function delegate(job: Job, parent: Pane) {
   let release: (() => void) | undefined;
   const newTab = async (...options: string[]) => {
     check(parent.workspace_id && parent.tab_id, 'wrong_parent');
-    const label = kind === 'pi' ? name : kind + '-' + name.slice(-4);
+    check(job.title, 'invalid_label');
     const { tab, root_pane: root } = await herdr<CreatedTab>('tab', 'create', '--workspace', parent.workspace_id,
-      '--no-focus', '--label', label, '--cwd', cwd, ...options);
+      '--no-focus', '--label', job.title, '--cwd', cwd, ...options);
     check(tab?.tab_id && tab.tab_id !== parent.tab_id && tab.workspace_id === parent.workspace_id &&
       tab.pane_count === 1 && tab.focused === false && root?.tab_id === tab.tab_id &&
       root.workspace_id === parent.workspace_id && root.focused === false && root.cwd === cwd &&
@@ -316,7 +322,8 @@ async function delegate(job: Job, parent: Pane) {
 }
 
 function promptFor(task: string) {
-  return `Delegated task:\n${task}`;
+  // Pi trims whitespace before interpreting shell (!) and slash commands.
+  return /^[!/-]/.test(task.trimStart()) ? 'Task: ' + task : task;
 }
 
 function failure(error: unknown, { pane, receipt }: { pane?: string; receipt?: string }) {
