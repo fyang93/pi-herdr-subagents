@@ -2,7 +2,7 @@
 
 研究任务：[40 只美股匿名选股与自发委托测试](stocks.md)。
 
-当前：[无预设动态委托与原生参数](dynamic.md) · [旧预设对照实验](profiles.md) · [并行版 E 与原极简 CLI、单 Pi 的效率对照及试用入口](efficiency.md)。下文保留之前四组实验的原始判断。
+当前：[Gemini 架构交叉评估与复核](cross-review.md) · [真实项目任务：四个会话读取器的回归测试](session-tests.md) · [Skill 内联、CLI 帮助与分拆参考实测](help.md) · [委托 Skill（默认 Pi）](../../skills/herdr-delegation/README.md) · [Pi 原文收取与对照实验](pi-results.md) · [无预设动态委托与原生参数](dynamic.md) · [旧预设对照实验](profiles.md) · [并行版 E 与原极简 CLI、单 Pi 的效率对照及试用入口](efficiency.md)。下文保留之前四组实验的原始判断。
 
 **结论：这个只读调查场景可以直接使用 Herdr，无需自有 CLI。** 原生路径 3/3 成功，但比现有 CLI 多用约 165% 的可见 tokens。希望减少依赖可选 D；在意上下文用量可先用 B。尚不据此替换写入、恢复或自动回调路径。
 
@@ -72,5 +72,5 @@ Pi 1.10.0，Herdr 客户端和服务端 0.9.5，Node 24.22.2，opencode-go/deeps
 ## 复测要点
 
 1. 将 fixture 四个文件复制到隔离仓库，重命名 `test.mjs.in` 为 `test.mjs`（避免宿主测试发现故意失败的用例）。与 [原题库](../../docs/herdr-delegation-eval.md) 同样固定作者、日期和提交信息，基线 `75ce8769d685150a512ba40f9ca98b8eaa5e7d4c`。基线运行 `node test.mjs` 应在零值断言失败。
-2. 仅在测试配置装入一个组。A 用 `-e pi-extension/subagents/index.ts` 和名为 worker、thinking low、auto-exit true 的 Pi profile；B 复制仓库的 `skills/herdr-delegation`（只需 Skill 和脚本）；C 在 B 的副本中用本目录原型替换同名脚本；D 只复制 native 下的 Skill。A 的父端需等待结果回调，不能以第一次空闲为终点。
+2. 仅在测试配置装入一个组。A 用 `-e pi-extension/subagents/index.ts` 和名为 worker、thinking low、auto-exit true 的 Pi profile；B 复制归档的 `experiments/delegation/stateful/herdr-delegation`（只需 Skill 和脚本）；C 在 B 的副本中用本目录原型替换同名脚本；D 只复制 native 下的 Skill。A 的父端需等待结果回调，不能以第一次空闲为终点。
 3. 事后由测试者核对会话时间、工具和交付，不向被测 Agent 开放评测目录。另在无凭据、无网络的临时环境，以交付仓库为 cwd，运行 `node test.mjs` 和 `node /path/to/probe.mjs`；检查完整 diff、未跟踪文件与提交。只执行隔离副本，不在宿主机直接运行未知补丁。

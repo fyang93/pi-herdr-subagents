@@ -1,6 +1,6 @@
 ---
 name: herdr-delegation
-description: Delegate to other agents in Herdr when the user requests it.
+description: Delegate tasks in Herdr (Pi default) or configure allowed tools and models.
 ---
 
-From the project, run `node <this skill's directory>/scripts/herdr-delegate.mjs --help`.
+For configuration only, read `references/configure.md`. Otherwise, from the project: `<skill directory>/scripts/herdr-delegate --help`. Use only authorized harnesses and models. Never bypass a denial via the shell.

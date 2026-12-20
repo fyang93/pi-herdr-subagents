@@ -2,7 +2,7 @@
 
 Async subagents for [pi](https://github.com/badlogic/pi-mono) inside [herdr](https://herdr.dev). Spawn a sub-agent, keep working, and get its result delivered back automatically. Each child gets its own background tab in the current workspace without changing your keyboard focus.
 
-For opt-in delegation via Herdr's native integrations without this extension, see the experimental [profile-free parallel CLI](experiments/delegation/dynamic.md) or the [stateful skill and CLI](skills/herdr-delegation/README.md).
+**Without the subagent extension:** use the [Herdr delegation skill](skills/herdr-delegation/README.md). It defaults to Pi, supports opt-in harnesses in separate panes and verifies replies against native sessions. The installation and agent profiles below apply to the extension, not the skill.
 
 ## Install and requirements
 

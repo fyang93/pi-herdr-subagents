@@ -3,7 +3,7 @@
 在安装了官方 Pi 集成的本地 Herdr pane 中，从目标项目执行。无需构建，启动器优先 Bun（已测 1.4.4），找不到 Bun 时才用 Node.js 22.19+。不会因失败换引擎重发。
 
 ```sh
-skill=/absolute/path/to/experiments/delegation/herdr-delegation
+skill=/absolute/path/to/skills/herdr-delegation
 export PATH="$skill/scripts:$PATH"
 herdr-delegate batch 'Inspect the parser' 'Inspect the tests'
 herdr-delegate batch 'Inspect gateway.txt' 'Inspect scheduler.txt' -- --tools read
@@ -11,8 +11,9 @@ herdr-delegate run --task 'Check error handling' --async -- --tools read,grep --
 herdr-delegate collect "$receipt"  # 使用上一步返回的 receipt
 ```
 
-- 仅做只读委托，默认 Pi。一个批次 1–4 项，按输入顺序返回，共用启动参数；不同参数可分开 run。启动器不读 `.pi/agents`，不拼装角色提示、不选模型、不自动重试。用 `pi --skill "$skill"` 可显式启用发现入口，不与仓库的同名 Skill 或旧扩展同时加载。
-- 第一个 `--` 之后的参数逐项交给 `herdr agent start ... --`，由具体 CLI 解释。例如 `run --kind codex --task 'Inspect X' -- --profile local`。只传可信配置，勿传凭据、额外任务、破坏交互会话或关闭 Herdr 集成的选项。原生参数可以加载代码或改变权限；工具选择不是操作系统沙箱。非 Pi 仅验证参数传递。
+- 以下描述默认 Pi 路径；可选配置见 [Skill](../../skills/herdr-delegation/README.md)。一个批次 1–4 项，按输入顺序返回，共用启动参数；不同参数可分开 run。启动器不读 `.pi/agents`，不拼装角色提示、不选模型、不自动重试。用 `pi --skill "$skill"` 可显式启用发现入口，不与仓库的同名 Skill 或旧扩展同时加载。
+- 第一个 `--` 之后的参数逐项交给 `herdr agent start ... --`，由 Pi 解释。只传可信配置，勿传凭据、额外任务、破坏交互会话或关闭 Herdr 集成的选项。原生参数可以加载代码或改变权限；工具选择不是操作系统沙箱。
+- [Pi 收取方式已更新](pi-results.md)：需要 Herdr 的 Pi 官方集成和本地持久 JSONL。只读派发后的新增记录，按原始输入核对归属，不回退到终端。旧版本 Pi 回执不能跨版本使用，升级前请先收取。
 - 同步返回 `result_candidate`，需复核；异步 `submitted` 要自行 collect。部分失败退出码非零，保留其它结果。遇到 `unconfirmed` 先核对 pane 和回执，不要整批重发。没有自动唤醒、关窗或写入协调。
 
 ## 预登记

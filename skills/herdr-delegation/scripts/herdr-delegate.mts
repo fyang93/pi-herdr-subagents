@@ -1,0 +1,285 @@
+import { execFile } from 'node:child_process';
+import { createHash, randomBytes } from 'node:crypto';
+import { parseArgs, promisify } from 'node:util';
+import { authorize, configuration, nativeTargets, resourceHelp } from './config.mts';
+import { piAnchor, piPath, piReply } from './pi-reply.mts';
+
+type Session = { agent: string; kind: string; source: string; value: string };
+type Agent = {
+  name: string; agent: string; focused?: boolean; cwd: string; pane_id: string;
+  agent_session?: Session; interactive_ready: boolean; agent_status: string;
+};
+type Pane = { pane_id: string; tab_id?: string; workspace_id?: string };
+type ProcessInfo = {
+  pane_id: string; shell_pid: number; foreground_process_group_id: number;
+  foreground_processes: { pid: number; name: string }[];
+};
+
+type Target = { name: string; anchor: string; pane: string; model?: string };
+type Job = {
+  command: string; name: string; task?: string; receipt?: string; kind: string;
+  model?: string; native: string[]; keep?: boolean; async?: boolean;
+};
+
+const exec = promisify(execFile);
+const receiptPattern = /^[a-z][a-z0-9_-]{0,31}\.pi\.p\d{1,16}-[a-f0-9]{24}\.[a-f0-9]{24}(?:\.[\w-]{1,342})?$/;
+const help = `From the project inside local Herdr:
+  batch TASK [TASK ...]   (parallel, shared options, input order)
+  run --task TEXT
+Pi default. Pi options: --name NAME (run), --async (run/batch/ask), --keep, -- PI_ARGS...
+  collect RECEIPT [RECEIPT ...] [--keep]
+  pending   (recover live Pi receipts after interruption)
+  ask RECEIPT --task TEXT [--async|--keep]
+  close RECEIPT
+Pi closes on confirmed collection unless kept or focused. Collect async jobs yourself.
+Keep Pi integration & persistence enabled. After --: --tools read --no-mcp --thinking low
+Verify candidate answers. Never resend uncertain work or approve prompts.`;
+
+const env = Object.fromEntries(['PATH', 'HERDR_ENV', 'HERDR_SOCKET_PATH', 'HERDR_PANE_ID',
+  'HERDR_TAB_ID', 'HERDR_WORKSPACE_ID'].map(key => [key, process.env[key]]));
+const cwd = process.cwd();
+function check(condition: unknown, message: string): asserts condition {
+  if (!condition) throw new Error(message);
+}
+async function herdr<T = unknown>(...args: string[]): Promise<T> {
+  try {
+    const { stdout: raw } = await exec('herdr', args, {
+      encoding: 'utf8', env, timeout: 125000,
+    });
+    if (args[0] === 'pane' && ['run', 'close', 'report-metadata'].includes(args[1]) && !raw.trim()) return undefined as T;
+    const reply = JSON.parse(raw);
+    if (!reply?.result) throw new Error();
+    return reply.result;
+  } catch (error) {
+    let code: unknown;
+    if (error instanceof Error && 'stderr' in error) {
+      try { code = JSON.parse(String(error.stderr)).error.code; } catch {}
+    }
+    throw new Error(typeof code === 'string' ? code : 'herdr_failed');
+  }
+}
+
+async function agent(action: 'get' | 'start', ...args: string[]): Promise<Agent> {
+  return (await herdr<{ agent: Agent }>('agent', action, ...args)).agent;
+}
+
+async function verify({ name, anchor, pane, model }: Target, initial?: Session, allowWorking = false) {
+  const current = await agent('get', name);
+  const session = current.agent_session;
+  check(current.name === name && current.cwd === cwd && current.pane_id === pane &&
+    current.agent === 'pi' && session?.agent === 'pi' && session.value && session.source && session.kind,
+    'identity_unconfirmed');
+  if (initial) check((['kind', 'source', 'value', 'agent'] as const).every(k => session[k] === initial[k]), 'session_changed');
+  check((allowWorking && current.agent_status === 'working') ||
+    (current.interactive_ready === true && ['idle', 'done'].includes(current.agent_status)), 'not_ready');
+  const { process_info: info } = await herdr<{ process_info: ProcessInfo }>('pane', 'process-info', '--pane', pane);
+  const pid = info.foreground_process_group_id;
+  check(info.pane_id === pane && pid > 0 && pid !== info.shell_pid &&
+    info.foreground_processes.some(p => p.pid === pid && p.name === 'pi'), 'foreground_unconfirmed');
+  const binding = [env.HERDR_SOCKET_PATH, env.HERDR_PANE_ID, cwd, pane, name, 'pi', pid,
+    session.kind, session.source, session.value, anchor, model];
+  const digest = createHash('sha256').update(JSON.stringify(binding)).digest('hex').slice(0, 24);
+  const suffix = model && Buffer.from(model).toString('base64url');
+  return { session, focused: current.focused, receipt: [name, 'pi', anchor, digest, suffix].filter(Boolean).join('.') };
+}
+
+
+async function piArgs(args: string[], model?: string) {
+  // Don't let a second parser override model selection or resume an unrelated session.
+  const options = args.slice(1);
+  for (let i = 0; i < options.length; i++) {
+    if (['--no-mcp', '--no-tools', '--no-builtin-tools', '--no-skills', '--no-prompt-templates'].includes(options[i])) continue;
+    check(['--tools', '--exclude-tools', '--thinking', '--append-system-prompt'].includes(options[i]) &&
+      options[++i] && !options[i].startsWith('-'), 'invalid_pi_option');
+  }
+  if (model) {
+    // Pi also accepts fuzzy patterns. A post-turn check alone is too late to prevent billing.
+    const { stdout } = await exec('pi', ['--no-extensions', '--list-models', model],
+      { encoding: 'utf8', timeout: 15000, env: { ...process.env, NO_COLOR: '1' } });
+    check(stdout.split('\n').some(row => {
+      const [provider, id] = row.trim().split(/\s+/);
+      return id && provider + '/' + id === model;
+    }), 'exact_pi_model_required');
+    options.unshift('--model', model);
+  }
+  return options.length ? ['--', ...options] : [];
+}
+
+async function main() {
+  const argv = process.argv.slice(2);
+  if (argv[0] === 'config' && argv.length === 1) return configuration();
+  if (argv[0] === 'internal' && argv.length === 1) return (await import('./native.mts')).inPane();
+  if (argv[0] === '--help' || (argv[1] === '--help' && ['run', 'batch', 'collect', 'ask', 'close'].includes(argv[0]))) {
+    const { harnesses, pending } = configuration();
+    if (pending) return 'Project configuration requires approval. See references/configure.md.';
+    const usage = Object.hasOwn(harnesses, 'pi') ? help : 'Pi disabled. Select an enabled target for run --task TEXT or batch TASK...';
+    return usage + resourceHelp(harnesses);
+  }
+  const boundary = argv.indexOf('--');
+  const native = boundary < 0 ? [] : argv.splice(boundary);
+  check(native.length !== 1, 'missing_native_args');
+  const { positionals: [command, token, ...extra], values } = parseArgs({
+    args: argv, allowPositionals: true, options: {
+      task: { type: 'string' }, name: { type: 'string' }, async: { type: 'boolean' }, keep: { type: 'boolean' },
+      kind: { type: 'string' }, model: { type: 'string' },
+    },
+  });
+  check(['batch', 'run', 'collect', 'ask', 'close', 'pending'].includes(command), 'invalid_command');
+  check(env.HERDR_ENV === '1' && env.HERDR_SOCKET_PATH && env.HERDR_PANE_ID &&
+    !process.env.HERDR_REMOTE && !process.env.HERDR_MACHINE, 'local_herdr_required');
+  const { pane: parent } = await herdr<{ pane: Pane }>('pane', 'current', '--current');
+  check(parent.pane_id === env.HERDR_PANE_ID &&
+    (!env.HERDR_TAB_ID || parent.tab_id === env.HERDR_TAB_ID) &&
+    (!env.HERDR_WORKSPACE_ID || parent.workspace_id === env.HERDR_WORKSPACE_ID), 'wrong_parent');
+  check(!values.async || !values.keep, 'keep_on_collect');
+
+  if (command === 'pending') {
+    check(token === undefined && !native.length && !Object.keys(values).length, 'invalid_pending');
+    type Listed = Pane & { cwd: string; agent?: string; tokens?: Record<string, string> };
+    const { panes } = await herdr<{ panes: Listed[] }>('pane', 'list');
+    // Display metadata is a recovery hint only. collect/ask/close revalidate every binding.
+    return panes.flatMap(p => {
+      if (p.cwd !== cwd || p.agent !== 'pi' || p.tokens?.hd_parent !== parent.pane_id) return [];
+      const size = Number(p.tokens.hd_size);
+      if (!Number.isInteger(size) || size < 1 || size > 512) return [];
+      const receipt = Array.from({ length: Math.ceil(size / 64) }, (_, i) => p.tokens?.['hd_part' + i]).join('');
+      return receipt.length === size && receiptPattern.test(receipt) ? [{ pane: p.pane_id, receipt }] : [];
+    });
+  }
+  if (['collect', 'ask', 'close'].includes(command)) {
+    const keys = command === 'ask' ? ['task', 'async', 'keep'] : command === 'collect' ? ['keep'] : [];
+    const receipts = [token, ...extra];
+    check(!native.length && (!extra.length || command === 'collect') && Object.keys(values).every(k => keys.includes(k)) &&
+      (command !== 'ask' || values.task?.trim()) && receipts.every(r => receiptPattern.test(r)) &&
+      new Set(receipts).size === receipts.length, 'invalid_receipt');
+    const jobs = receipts.map(receipt => {
+      const [name, , , , id] = receipt.split('.');
+      const model = id ? Buffer.from(id, 'base64url').toString() : undefined;
+      return delegate({ ...values, command, kind: 'pi', name, native, model, receipt });
+    });
+    return extra.length ? Promise.all(jobs) : jobs[0];
+  }
+  const batch = command === 'batch';
+  const tasks = batch ? [token, ...extra] : [values.task ?? ''];
+  if (batch) check(values.name === undefined && values.task === undefined && tasks.every(t => t?.trim()), 'invalid_batch');
+  else check(token === undefined && values.task?.trim() &&
+    (values.name === undefined || /^[a-z][a-z0-9_-]{0,31}$/.test(values.name)), 'invalid_run');
+
+  const kind = values.kind ?? 'pi';
+  const model = authorize(kind, values.model);
+  check(kind === 'pi' || nativeTargets.has(kind), 'native_only');
+  check(kind === 'pi' || (!native.length && !values.keep && !values.async && values.name === undefined), 'sync_only');
+  const args = kind === 'pi' ? await piArgs(native, model) : [];
+  const jobs = tasks.map(task => delegate({
+    ...values, command, kind, model, task, name: values.name ?? 'hd-' + randomBytes(6).toString('hex'), native: args,
+  }));
+  return batch ? Promise.all(jobs) : jobs[0];
+}
+
+async function delegate(job: Job) {
+  const { kind, name, command, model, task } = job;
+  let pane: string | undefined, receipt = job.receipt;
+  const split = async (...options: string[]) => {
+    const result = await herdr<{ pane: Pane }>('pane', 'split', '--current', '--direction', 'right', '--cwd', cwd, '--no-focus', ...options);
+    pane = result.pane.pane_id;
+    check(pane && pane !== env.HERDR_PANE_ID, 'invalid_split');
+    return pane;
+  };
+  try {
+    if (kind !== 'pi') {
+      const { native } = await import('./native.mts');
+      return await native({ kind, model, task: task! }, split, herdr);
+    }
+
+    let target: Target;
+    const confirm = async () => {
+      const current = await verify(target);
+      check(current.receipt === receipt, 'identity_changed');
+      return current;
+    };
+    let canClose = false, end: number | undefined;
+    const collect = async () => {
+      const current = await confirm();
+      return piReply(piPath(current.session), target.anchor, async size => {
+        end = size;
+        canClose = (await confirm()).focused === false;
+      }, model);
+    };
+    let result: string;
+    if (receipt) {
+      pane = (await agent('get', name)).pane_id;
+      target = { pane, name, anchor: receipt.split('.')[2], model };
+      if (command === 'collect') {
+        // Do not spend the caller's wait budget on another parent's or a recycled name.
+        check((await verify(target, undefined, true)).receipt === receipt, 'identity_changed');
+        await herdr('agent', 'wait', pane, '--timeout', '120000');
+      }
+      result = await collect();
+    } else {
+      pane = await split();
+      const start = await agent('start', name, '--kind', 'pi', '--pane', pane, ...job.native);
+      check(start.name === name && start.agent === 'pi' && start.pane_id === pane && start.cwd === cwd, 'startup_unconfirmed');
+      check(start.agent_session?.value, 'pi_session_required');
+      const anchor = piAnchor(piPath(start.agent_session), promptFor(task!));
+      target = { pane, name, anchor, model };
+      receipt = (await verify(target, start.agent_session)).receipt;
+    }
+    if (task !== undefined) {
+      const prompt = promptFor(task);
+      if (command === 'ask') {
+        check(authorize(kind, model) === model, 'model_changed');
+        const { session } = await confirm();
+        target.anchor = piAnchor(piPath(session), prompt, end);
+        receipt = (await verify(target, session)).receipt;
+      }
+      // Store the non-secret receipt on the live pane before trying to deliver. No second registry.
+      // Herdr 0.9.5 silently truncates individual display tokens at 80 characters.
+      const parts = receipt.match(/.{1,64}/g)!;
+      await herdr('pane', 'report-metadata', pane, '--source', 'herdr-delegation',
+        '--token', 'hd_parent=' + env.HERDR_PANE_ID, '--token', 'hd_size=' + receipt.length,
+        ...parts.flatMap((part, i) => ['--token', 'hd_part' + i + '=' + part]));
+      const wait = job.async
+        ? ['--until', 'working', '--until', 'done', '--until', 'blocked', '--timeout', '5000']
+        : ['--timeout', '120000'];
+      // Names can be recycled while publishing metadata. Recheck and address the original pane.
+      const { session } = await confirm();
+      check(piAnchor(piPath(session), prompt) === target.anchor, 'pi_turn_unconfirmed');
+      const sent = await herdr<{ agent: Agent }>('agent', 'prompt', pane, prompt, '--wait', ...wait);
+      check(sent.agent?.pane_id === pane && sent.agent.name === name &&
+        sent.agent.agent_session?.value === session.value, 'submission_unconfirmed');
+      check(sent.agent?.agent_status !== 'blocked', 'agent_blocked');
+      if (job.async) {
+        check(['working', 'done'].includes(sent.agent?.agent_status), 'submission_unconfirmed');
+        return { status: 'submitted', receipt, pane };
+      }
+      result = await collect();
+    }
+    let cleanup = 'kept';
+    if (!job.keep && canClose) {
+      try {
+        await herdr('pane', 'close', pane);
+        cleanup = 'closed';
+      } catch { cleanup = 'unconfirmed'; }
+    }
+    if (command === 'close') {
+      check(cleanup === 'closed', 'close_unconfirmed');
+      return { status: 'closed', pane };
+    }
+    return { status: 'result_candidate', receipt, pane, cleanup, result: result! };
+  } catch (error) {
+    return failure(error, { pane, receipt });
+  }
+}
+
+function promptFor(task: string) {
+  return `Delegated task:\n${task}`;
+}
+
+function failure(error: unknown, { pane, receipt }: { pane?: string; receipt?: string }) {
+  process.exitCode = 1;
+  const reason = error instanceof Error && /^[a-z_]+$/.test(error.message) ? error.message : 'invalid_request_or_response';
+  return { status: 'unconfirmed', reason, pane, receipt };
+}
+
+const output = await main().catch(error => failure(error, {}));
+if (output !== undefined) console.log(typeof output === 'string' ? output : JSON.stringify(output));

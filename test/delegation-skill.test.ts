@@ -1,14 +1,18 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { loadSkillsFromDir } from "@earendil-works/pi-coding-agent";
+import { piAnchor, piReply } from "../skills/herdr-delegation/scripts/pi-reply.mts";
 
-test("Pi discovers the delegation skill and its portable CLI help without a Herdr session", () => {
-  const dir = fileURLToPath(new URL("../skills/herdr-delegation/", import.meta.url));
+const skillDir = fileURLToPath(new URL("../skills/herdr-delegation/", import.meta.url));
+const cli = join(skillDir, "scripts/herdr-delegate");
+
+test("archived stateful experiment retains its own skill and CLI help", () => {
+  const dir = fileURLToPath(new URL("../experiments/delegation/stateful/herdr-delegation/", import.meta.url));
   const { skills, diagnostics } = loadSkillsFromDir({ dir, source: "path" });
   assert.deepEqual(diagnostics, []);
   assert.deepEqual(skills.map(s => s.name), ["herdr-delegation"]);
@@ -37,44 +41,82 @@ test("native arm is discoverable without the helper or the extension", () => {
 function statelessFixture(t: TestContext) {
   const dir = mkdtempSync(join(tmpdir(), "herdr-receipt-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const cli = join(experiment, "herdr-delegation/scripts/herdr-delegate");
+  mkdirSync(join(dir, ".git"));
+  writeFileSync(join(dir, ".git/HEAD"), "ref: refs/heads/main\n");
   symlinkSync(process.execPath, join(dir, "node"));
   if (process.env.TEST_BUN) symlinkSync(process.env.TEST_BUN, join(dir, "bun"));
   // Project Bun settings and .env must not change the launcher's environment.
   writeFileSync(join(dir, ".env"), "HERDR_REMOTE=1\n");
   writeFileSync(join(dir, "bunfig.toml"), 'preload = ["./missing.ts"]\n');
-  const env = { PATH: dir, PI_CODING_AGENT_DIR: join(dir, "config"), HERDR_ENV: "1", HERDR_PANE_ID: "w1:p1", HERDR_SOCKET_PATH: join(dir, "fake") };
+  const env = { PATH: dir, HOME: join(dir, "home"), PI_CODING_AGENT_DIR: join(dir, "config"), HERDR_ENV: "1", HERDR_PANE_ID: "w1:p1", HERDR_SOCKET_PATH: join(dir, "fake") };
+  writeFileSync(join(dir, "pi"), `#!${process.execPath}
+if (process.argv[3] !== "--list-models") process.exit(2);
+console.log("a  b  64k\\nother large 128k\\nlocal small 128k");
+`, { mode: 0o700 });
   // Each call is a new process, as with the real Herdr. Only the fake server stores the prompt.
   writeFileSync(join(dir, "herdr"), `#!${process.execPath}
 const fs = require("node:fs");
 const [group, command, ...args] = process.argv.slice(2);
-const name = args[0];
+const byPane = command === "prompt" && args[0].startsWith("w1:");
+const name = byPane ? fs.readFileSync("name-" + args[0], "utf8") : args[0];
 const prompt = "prompt-" + name;
-const pane = command === "split" ? "w1:p" + process.pid :
+const pane = byPane ? args[0] : command === "wait" ? name : command === "split" ? "w1:p" + process.pid :
   group === "pane" || command === "start" ? args[args.indexOf("--pane") + 1] :
   fs.readFileSync("pane-" + name, "utf8");
-const kind = command === "start" ? args[args.indexOf("--kind") + 1] :
-  command === "get" || command === "process-info" ? fs.readFileSync("kind-" + pane, "utf8") : "pi";
-const agent = { name, agent: kind, pane_id: pane, cwd: process.cwd(),
-  agent_session: { agent: kind, kind: "id", source: "integration", value: fs.readFileSync("session", "utf8") },
-  agent_status: "idle", interactive_ready: true };
+const id = fs.readFileSync("session", "utf8");
+const path = process.cwd() + "/" + pane + "-" + id + ".jsonl";
+const agent = { name, agent: "pi", pane_id: pane, cwd: process.cwd(),
+  agent_session: id === "no-session" ? undefined : id === "no-path"
+    ? { agent: "pi", kind: "id", source: "integration", value: id }
+    : { agent: "pi", kind: "path", source: "herdr:pi", value: path },
+  agent_status: "idle", focused: name === "focused", interactive_ready: true };
 let result = { agent };
 switch (group + " " + command) {
   case "pane current": result = { pane: { pane_id: "w1:p1" } }; break;
   case "pane split":
     if (!args.includes("--direction") || !args.includes("--no-focus")) process.exit(2);
-    fs.writeFileSync("split-" + pane, "");
+    fs.writeFileSync("split-" + pane, JSON.stringify(args));
     result = { pane: { pane_id: agent.pane_id } }; break;
+  case "pane report-metadata": {
+    const tokens = Object.fromEntries(args.filter((_, i) => args[i - 1] === "--token").map(v => { const [k, value] = v.split("="); return [k, value.slice(0,80)]; }));
+    if (fs.existsSync("recycle-name")) fs.writeFileSync("pane-review", "w1:p999");
+    fs.writeFileSync("token-" + name, JSON.stringify({pane_id:name, cwd:process.cwd(), agent:"pi", tokens}));
+    process.exit(0);
+  }
+  case "pane list": {
+    const panes = fs.readdirSync(".").filter(f => f.startsWith("token-")).map(f => JSON.parse(fs.readFileSync(f)));
+    result = { panes }; break;
+  }
+  case "pane close":
+    fs.rmSync("token-" + name, { force:true });
+    fs.writeFileSync("closed-" + name, "", {flag:"wx"}); process.exit(0);
+  case "pane run": {
+    if (args[1] !== 'exec "$HD_ENTRY" internal') process.exit(2);
+    const split = JSON.parse(fs.readFileSync("split-" + name, "utf8"));
+    const env = {...process.env, HOME: process.cwd() + "/home", HERDR_PANE_ID: name};
+    for (const key of ["HD_ENTRY","HD_JOB"]) env[key] = split.find(x => x.startsWith(key + "=")).slice(key.length+1);
+    require("node:child_process").execFileSync(env.HD_ENTRY, ["internal"], {env});
+    process.exit(0);
+  }
   case "pane process-info": result = { process_info: { pane_id: agent.pane_id, shell_pid: 1,
-    foreground_process_group_id: 42, foreground_processes: [{ pid: 42, name: kind }] } }; break;
+    foreground_process_group_id: 42, foreground_processes: [{ pid: 42, name: "pi" }] } }; break;
   case "agent start":
-    fs.writeFileSync("kind-" + pane, kind);
+    if (args[1] !== "--kind" || args[2] !== "pi") process.exit(2);
     fs.writeFileSync("start-" + name, JSON.stringify(args));
     fs.writeFileSync("pane-" + name, pane, { flag: "wx" });
+    fs.writeFileSync("name-" + pane, name);
     break;
-  case "agent get": case "agent wait": break;
+  case "agent get": break;
+  case "agent wait": fs.appendFileSync("waited", name + "\\n"); break;
   case "agent prompt": {
-    fs.writeFileSync(prompt, args[1], { flag: "wx" });
+    fs.appendFileSync("delivery-attempts", name + "\\n");
+    fs.writeFileSync("destination-" + name, args[0]);
+    fs.writeFileSync(prompt, args[1]);
+    const launch = JSON.parse(fs.readFileSync("start-" + name, "utf8"));
+    const [provider, ...ids] = launch.includes("--model") ? launch[launch.indexOf("--model")+1].split("/") : ["pi","default"];
+    fs.writeFileSync("wait-" + name, JSON.stringify(args.slice(2)));
+    if (args.includes("working")) agent.agent_status = "working";
+    if (args[1].endsWith("blocked")) { agent.agent_status = "blocked"; break; }
     if (args[1].endsWith("first")) {
       // A sequential implementation cannot get past this barrier.
       const deadline = Date.now() + 2000;
@@ -84,14 +126,19 @@ switch (group + " " + command) {
       }
     } else if (args[1].endsWith("second")) fs.writeFileSync("second-started", "");
     else if (args[1].endsWith("timeout")) process.exit(1);
+    const answer = args[1].split("\\n").slice(1).join("\\n");
+    const lines = [
+      { type: "session", id: "file" },
+      { type: "message", id: "u", parentId: null, message: { role: "user", content: [{ type: "text", text: args[1] }] } },
+      { type: "message", id: "a", parentId: "u", message: { role: "assistant", provider, model:ids.join("/"), stopReason: "stop",
+        content: [{ type: "thinking", thinking: "private" }, { type: "text", text: answer }] } },
+    ];
+    fs.appendFileSync(path, lines.map(x => JSON.stringify(x)).join("\\n") + "\\n");
+    // The model finished, but the caller never received the dispatch acknowledgement.
+    if (args[1].endsWith("ack-lost")) process.exit(1);
     break;
   }
-  case "agent read": {
-    const body = fs.readFileSync(prompt, "utf8");
-    const tag = body.match(/BEGIN-([a-f0-9]+)/)[1];
-    console.log("BEGIN-" + tag + "\\n" + body.split("\\n").at(-1) + "\\nEND-" + tag);
-    process.exit(0);
-  }
+  case "agent read": fs.writeFileSync("pi-screen-read", ""); process.exit(2);
   default: process.exit(2);
 }
 console.log(JSON.stringify({ result }));
@@ -101,13 +148,13 @@ console.log(JSON.stringify({ result }));
   });
   writeFileSync(join(dir, "session"), "one");
   const started = (name: string) => JSON.parse(readFileSync(join(dir, "start-" + name), "utf8")) as string[];
-  return { dir, call, started };
+  const sessionPath = (name: string) => join(dir, readFileSync(join(dir, "pane-" + name), "utf8") + "-one.jsonl");
+  return { dir, call, started, sessionPath };
 }
 
 test("the launcher prefers Bun but never retries failed work with Node", t => {
   const dir = mkdtempSync(join(tmpdir(), "herdr-launch-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const cli = join(experiment, "herdr-delegation/scripts/herdr-delegate");
   const call = () => execFileSync(cli, ["--help"], { cwd: dir, env: { PATH: dir }, encoding: "utf8" });
   writeFileSync(join(dir, "node"), "#!/bin/sh\necho node\n", { mode: 0o700 });
   assert.equal(call(), "node\n");
@@ -118,12 +165,12 @@ test("the launcher prefers Bun but never retries failed work with Node", t => {
 test("help works before dispatch without swallowing child options after --", t => {
   const { call, dir, started } = statelessFixture(t);
   const help = call("--help");
-  assert.match(help, /-- NATIVE_ARGS/);
-  assert.doesNotMatch(help, /--agent|preset/);
+  assert.match(help, /-- PI_ARGS/);
+  assert.doesNotMatch(help, /--kind|--agent|preset|claude|codex|agy/);
   for (const cmd of ["batch", "run", "collect"]) assert.equal(call(cmd, "--help"), help);
   assert.equal(readdirSync(dir).some(file => file.startsWith("split-")), false);
-  call("run", "--name", "sample", "--task", "Inspect", "--", "--append-system-prompt", "--help");
-  assert.deepEqual(started("sample").slice(5), ["--", "--append-system-prompt", "--help"]);
+  call("run", "--name", "sample", "--task", "Inspect", "--", "--tools", "read");
+  assert.deepEqual(started("sample").slice(5), ["--", "--tools", "read"]);
 });
 
 test("no implicit profiles: the task is the only context and no launch options are invented", t => {
@@ -134,17 +181,18 @@ test("no implicit profiles: the task is the only context and no launch options a
     writeFileSync(join(profiles, "review.md"), "---\nname: review\ncli: codex\n---\nUnrequested instructions");
   }
   const task = "Check the parser\nReturn an exact quote.";
-  const { receipt } = JSON.parse(call("run", "--name", "review", "--task", task));
+  const { receipt, result } = JSON.parse(call("run", "--name", "review", "--task", task));
+  assert.equal(result, task);
   assert.equal(receipt.split(".")[1], "pi");
   assert.deepEqual(started("review").slice(5), []);
   const prompt = readFileSync(join(dir, "prompt-review"), "utf8");
   assert.ok(prompt.endsWith(task));
-  assert.doesNotMatch(prompt, /Unrequested instructions|Role context/);
+  assert.doesNotMatch(prompt, /Unrequested instructions|Role context|BEGIN-|END-|HANDOFF/);
 });
 
-test("batch preserves native argv, even values with spaces, shell syntax or another separator", t => {
+test("batch preserves native argv, even values with spaces and shell syntax", t => {
   const { call, dir, started } = statelessFixture(t);
-  const native = ["--", "--tools", "read", "--append-system-prompt", "A 'quote' $(touch unsafe)\nB", "--", "x"];
+  const native = ["--", "--tools", "read", "--append-system-prompt", "A 'quote' $(touch unsafe)\nB"];
   const results = JSON.parse(call("batch", "A", "B", ...native));
   assert.deepEqual(results.map((r: { result: string }) => r.result), ["A", "B"]);
   for (const { receipt } of results) {
@@ -155,24 +203,15 @@ test("batch preserves native argv, even values with spaces, shell syntax or anot
   assert.ok(!readdirSync(dir).includes("unsafe"));
 });
 
-test("native options belong to the selected CLI, not the wrapper", t => {
-  const { call, started } = statelessFixture(t);
-  for (const [kind, flag] of [["claude", "--agent"], ["codex", "--profile"], ["agy", "--model"]]) {
-    const { receipt } = JSON.parse(call("run", "--task", "Inspect", "--async", "--kind", kind, "--", flag, "demo"));
-    const [name, actualKind] = receipt.split(".");
-    assert.equal(actualKind, kind);
-    assert.deepEqual(started(name).slice(5), ["--", flag, "demo"]);
-    assert.equal(JSON.parse(call("collect", receipt)).result, "Inspect");
-  }
-});
-
 test("retired syntax, ambiguous batches and collect overrides fail before launching", t => {
   const { call, dir } = statelessFixture(t);
-  const receipt = "name.pi." + "a".repeat(12) + "." + "b".repeat(24);
+  const receipt = "name.pi.p0-" + "a".repeat(24) + "." + "b".repeat(24);
   for (const args of [
+    ["run", "--kind", "claude", "--task", "A"], ["batch", "--kind", "agy", "A"],
+    ["collect", receipt.replace(".pi.", ".codex.")],
     ["list"], ["run", "--agent", "review", "--task", "A"], ["batch", "--agent", "review", "A"],
     ["batch", "A", "--tools", "read"], ["batch", "A", "--"], ["batch", "--", "--tools", "read"],
-    ["batch", "A", "  "], ["batch", "A", "B", "C", "D", "E"], ["collect", receipt, "--", "--tools", "read"],
+    ["batch", "A", "  "], ["collect", receipt, "--", "--tools", "read"],
   ]) {
     assert.throws(() => call(...args), (error: unknown) =>
       JSON.parse((error as { stdout: string }).stdout).status === "unconfirmed");
@@ -180,29 +219,326 @@ test("retired syntax, ambiguous batches and collect overrides fail before launch
   assert.equal(readdirSync(dir).some(file => file.startsWith("split-")), false);
 });
 
-test("stateless experiment passes an explicit split direction and can collect its own receipt", t => {
+function configFiles(dir: string) {
+  const global = join(dir, "home/.agents");
+  const project = join(dir, ".agents");
+  for (const path of [global, project]) mkdirSync(path, { recursive: true });
+  return [global, project].map(path => join(path, "herdr-delegation.json"));
+}
+
+test("model lists restrict launches; omission inherits, a subset narrows and no raw flag overrides", t => {
+  const { call, started, dir } = statelessFixture(t);
+  const [global, project] = configFiles(dir);
+  assert.deepEqual(JSON.parse(call("config")), { global, project, harnesses: { pi: {} } });
+  assert.throws(() => call("config", "--free"));
+  assert.throws(() => call("run", "--task", "X", "--model", "a/b"));
+  const models = ["a/b", "a/c", "a/d", "a/e"];
+  writeFileSync(global, JSON.stringify({ harnesses: { pi: { models }, opencode: {}, extra: {} } }));
+  assert.match(call("--help"), /extra: native only/);
+  writeFileSync(project, JSON.stringify({ harnesses: { pi: {} } }));
+  assert.deepEqual(JSON.parse(call("config")).harnesses, { pi: { models } });
+  assert.doesNotMatch(call("--help"), /opencode|extra/);
+  assert.throws(() => call("run", "--task", "X"));
+  assert.throws(() => call("run", "--task", "X", "--kind", "opencode"));
+  assert.throws(() => call("run", "--task", "X", "--model", "a/c"), (e: unknown) =>
+    JSON.parse((e as {stdout: string}).stdout).reason === "exact_pi_model_required");
+  for (const args of [["--model", "other"], ["--", "--model=a/c"], ["--", "--models", "*"],
+    ["--", "--provider", "other"], ["--", "--session", "old"], ["--", "--tools", "--model"]]) {
+    assert.throws(() => call("run", "--task", "X", "--model", "a/b", ...args));
+  }
+  writeFileSync(project, JSON.stringify({ harnesses: { pi: { models: ["a/b"] } } }));
+  assert.throws(() => call("run", "--task", "X", "--model", "a/c"));
+  assert.equal(readdirSync(dir).some(f => f.startsWith("split-")), false);
+  call("run", "--task", "X", "--name", "allowed", "--", "--thinking", "low");
+  assert.deepEqual(started("allowed").slice(5), ["--", "--model", "a/b", "--thinking", "low"]);
+  for (const models of [[], {}, ["*"], ["a/b", "a/b"], ["a/b", "--flag"], { fast: "a/b" }]) {
+    writeFileSync(project, JSON.stringify({ harnesses: { pi: { models } } }));
+    assert.throws(() => call("config"));
+  }
+});
+
+test("project expansion requires global approval of the exact checkout and contents", t => {
+  const { dir, call, started } = statelessFixture(t);
+  const [global, project] = configFiles(dir);
+  const harnesses = { pi: { models: ["local/small"] } };
+  const approve = (root: string, hash: string) => writeFileSync(global, JSON.stringify({
+    harnesses, trustedProjects: { [root]: hash },
+  }));
+  writeFileSync(global, JSON.stringify({ harnesses }));
+  writeFileSync(project, JSON.stringify({ harnesses: { pi: { models: ["other/large"] }, opencode: {} } }));
+  const { pending } = JSON.parse(call("config"));
+  assert.equal(pending.root, dir);
+  assert.match(pending.sha256, /^[a-f0-9]{64}$/);
+  assert.doesNotMatch(call("--help"), /other\/large|opencode/);
+  const run = () => JSON.parse(call("run", "--name", "review", "--model", "other/large", "--task", "Inspect"));
+  approve(join(dir, "other-checkout"), pending.sha256);
+  assert.throws(run, (e: unknown) =>
+    JSON.parse((e as { stdout: string }).stdout).reason === "project_approval_required");
+  assert.equal(readdirSync(dir).some(f => f.startsWith("split-")), false);
+  approve(dir, pending.sha256);
+  assert.equal(run().result, "Inspect");
+  assert.deepEqual(started("review").slice(5), ["--", "--model", "other/large"]);
+  appendFileSync(project, "\n");
+  assert.throws(() => call("batch", "X"));
+  writeFileSync(project, JSON.stringify({ trustedProjects: { [dir]: pending.sha256 } }));
+  assert.throws(() => call("config"));
+  writeFileSync(project, '{"harnesses":{"pi":{"command":"echo secret"}}}');
+  assert.throws(() => call("config"), (e: unknown) => !(e as {stdout: string}).stdout.includes("secret"));
+});
+
+test("OpenCode launches only in a new Herdr pane; only the native session export supplies the answer", t => {
   const { dir, call } = statelessFixture(t);
-  const { receipt } = JSON.parse(call("run", "--name", "review", "--task", "Inspect", "--async"));
+  const [global] = configFiles(dir);
+  writeFileSync(join(dir, "opencode"), `#!${process.execPath}
+const fs = require("node:fs"), args = process.argv.slice(2);
+const pane = process.env.HERDR_PANE_ID;
+if (!pane || pane === "w1:p1") process.exit(2);
+const sessionID = "ses_" + pane.replace(":", "_");
+if (args[0] === "run") {
+  const task = fs.readFileSync(0, "utf8");
+  fs.writeFileSync(sessionID, JSON.stringify({ task, args }), { flag: "wx" });
+  console.log(JSON.stringify({type:"text",sessionID,part:{ text:"NOT THE ANSWER" }}));
+  console.log(JSON.stringify({type:"step_finish",sessionID,part:{ reason:"stop" }}));
+} else if (args[0] === "export" && args[1] === sessionID) {
+  const { task } = JSON.parse(fs.readFileSync(sessionID, "utf8"));
+  const msg = (role, id, text) => ({
+    info: { role, id, sessionID, parentID:"u", providerID:"test", modelID:"demo", finish:"stop", time:{completed:1} },
+    parts: [{type:"text",sessionID,messageID:id,text}]
+  });
+  console.log(JSON.stringify({info:{id:sessionID,directory:process.cwd()},messages:[
+    msg("user","u",task === "stale" ? "other request" : task), msg("assistant","a","Reply: " + task)]}));
+} else process.exit(2);
+`, { mode: 0o700 });
+  assert.doesNotMatch(call("--help"), /opencode/);
+  const options = ["--kind", "opencode", "--model", "test/demo"];
+  assert.throws(() => call("batch", "A", ...options));
+  writeFileSync(global, JSON.stringify({ harnesses: { pi: {}, opencode: { models: ["test/demo"] } } }));
+  assert.match(call("--help"), /--kind opencode/);
+  for (const flags of [["--async"], ["--", "--auto"], ["--name", "reuse"], ["--keep"]]) {
+    assert.throws(() => call("run", "--task", "A", ...options, ...flags));
+  }
+  const jobs = JSON.parse(call("batch", "A", "B $(touch unsafe)", ...options));
+  assert.deepEqual(jobs.map((r: {result:string}) => r.result), ["Reply: A", "Reply: B $(touch unsafe)"]);
+  assert.notEqual(jobs[0].pane, jobs[1].pane);
+  for (const job of jobs) {
+    const { args } = JSON.parse(readFileSync(join(dir, job.session), "utf8"));
+    assert.deepEqual(args, ["run", "--pure", "--format", "json", "--title", "Herdr", "--model", "test/demo"]);
+  }
+  assert.throws(() => call("batch", "stale", "good", ...options), (e: unknown) => {
+    const [bad, good] = JSON.parse((e as {stdout:string}).stdout);
+    return bad.status === "unconfirmed" && !bad.result && good.result === "Reply: good";
+  });
+  assert.ok(!readdirSync(dir).includes("unsafe"));
+});
+
+test("agy gets one literal --print value and needs a matching persistent transcript, not stdout", t => {
+  const { dir, call } = statelessFixture(t);
+  const [global] = configFiles(dir);
+  writeFileSync(global, JSON.stringify({ harnesses: { agy: {} } }));
+  writeFileSync(join(dir, "agy"), `#!${process.execPath}
+const fs = require("node:fs"), path = require("node:path");
+const args = process.argv.slice(2);
+const id = require("node:crypto").randomUUID();
+const value = args.at(-1);
+if (!value.startsWith("--print=") || process.env.HERDR_PANE_ID === "w1:p1") process.exit(1);
+const task = value.slice("--print=".length);
+const folder = path.join(process.env.HOME, ".gemini/antigravity-cli/brain", id, ".system_generated/logs");
+if (task !== "missing") {
+  fs.mkdirSync(folder, {recursive:true});
+  const records = [
+    {type:"USER_INPUT",content:task,status:"DONE",step_index:0},
+    {type:"PLANNER_RESPONSE",source:"MODEL",status:"DONE",content:"actual " + task,step_index:1},
+  ];
+  fs.writeFileSync(path.join(folder, "transcript_full.jsonl"), records.map(r => JSON.stringify(r)).join("\\n") + "\\n");
+}
+console.log(JSON.stringify({session_id:id,result:"not a transcript"}));
+`, { mode: 0o700 });
+  assert.throws(() => call("run", "--task", "disallowed default"));
+  const task = "first\n--flag; $(touch unsafe)";
+  assert.equal(JSON.parse(call("run", "--kind", "agy", "--task", task)).result, "actual " + task);
+  assert.throws(() => call("run", "--kind", "agy", "--task", "missing"), (e: unknown) => {
+    const reply = JSON.parse((e as {stdout:string}).stdout);
+    return reply.status === "unconfirmed" && !reply.result;
+  });
+  assert.ok(!readdirSync(dir).includes("unsafe"));
+});
+
+test("follow-up checks the last turn, rotates the receipt and closes only its own confirmed idle pane", t => {
+  const { dir, call, sessionPath } = statelessFixture(t);
+  const first = JSON.parse(call("run", "--task", "edit file", "--name", "edit", "--keep"));
+  assert.equal(first.cleanup, "kept");
+  assert.doesNotMatch(readFileSync(join(dir, "prompt-edit"), "utf8"), /Read-only|no changes|no delegation/);
+  const second = JSON.parse(call("ask", first.receipt, "--task", "check diff", "--keep"));
+  assert.equal(second.result, "check diff");
+  assert.equal(first.pane, second.pane);
+  assert.notEqual(first.receipt, second.receipt);
+  assert.throws(() => call("close", first.receipt));
+  assert.throws(() => call("ask", first.receipt, "--task", "again"));
+  assert.equal(readFileSync(join(dir, "delivery-attempts"), "utf8"), "edit\nedit\n");
+  const initial = readFileSync(sessionPath("edit"), "utf8");
+  appendFileSync(sessionPath("edit"), '{"type":"message"}\n');
+  assert.throws(() => call("close", second.receipt));
+  assert.ok(!readdirSync(dir).some(f => f.startsWith("closed-")));
+  writeFileSync(sessionPath("edit"), initial);
+  assert.equal(JSON.parse(call("close", second.receipt)).status, "closed");
+  assert.equal(JSON.parse(call("run", "--task", "done")).cleanup, "closed");
+  assert.equal(JSON.parse(call("run", "--name", "focused", "--task", "user")).cleanup, "kept");
+});
+
+test("Pi returns verbatim text without requiring the model to echo transport markers", t => {
+  const { call, dir, sessionPath } = statelessFixture(t);
+  const task = "  if ready:\n    notify('报告')\n" + JSON.stringify({ data: "abc".repeat(125) }) + "\nline".repeat(1000) + "\n";
+  const { receipt } = JSON.parse(call("run", "--name", "format", "--task", task, "--async"));
+  assert.equal(JSON.parse(call("collect", receipt)).result, task);
+  assert.doesNotMatch(receipt, /notify|报告/);
+  assert.ok(!receipt.includes(dir));
+  const file = sessionPath("format");
+  const data = readFileSync(file, "utf8");
+  const reject = () => assert.throws(() => call("collect", receipt), (e: unknown) => {
+    const { stdout, stderr } = e as { stdout: string; stderr: string };
+    assert.doesNotMatch(stdout + stderr, /notify|private|secret|\.jsonl/);
+    return JSON.parse(stdout).status === "unconfirmed";
+  });
+  for (const changed of [
+    data.trimEnd(), data + '{"secret":\n', data.replace("Delegated task:", "Different:"),
+    data.replace('"parentId":"u"', '"parentId":"wrong"'),
+    data.replace('"type":"text","text":"  if', '"type":"toolCall","text":"  if'),
+    data + '{"type":"message","parentId":"a","id":"next","message":{"role":"user","content":"secret"}}\n',
+    data + '{"type":"branch_summary","parentId":"a","id":"other"}\n',
+    ...["length", "error", "aborted", "toolUse"].map(stop => data.replace('"stop"', JSON.stringify(stop))),
+  ]) {
+    writeFileSync(file, changed);
+    reject();
+  }
+  rmSync(file);
+  reject();
+  writeFileSync(join(dir, "other"), data);
+  symlinkSync(join(dir, "other"), file);
+  reject();
+  assert.ok(!readdirSync(dir).includes("pi-screen-read"));
+});
+
+test("Pi requires a verified session path before dispatch; no downgrade to terminal output", t => {
+  const { dir, call } = statelessFixture(t);
+  for (const name of ["no-path", "no-session"]) {
+    writeFileSync(join(dir, "session"), name);
+    assert.throws(() => call("run", "--name", name, "--task", "A"), (e: unknown) =>
+      JSON.parse((e as { stdout: string }).stdout).reason === "pi_session_required");
+    assert.ok(!readdirSync(dir).includes("prompt-" + name));
+  }
+});
+
+test("Pi reads only the bounded new turn, handles tools, and rejects changes during recheck", async t => {
+  const dir = mkdtempSync(join(tmpdir(), "herdr-tail-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, "session.jsonl");
+  writeFileSync(file, "not JSON: must not parse history\n");
+  const anchor = piAnchor(file, "inspect");
+  const output = " 中文\n  ".repeat(100000);
+  const entries = [
+    { type: "message", id: "u", message: { role: "user", content: "inspect" } },
+    { type: "message", id: "a", parentId: "u", message: { role: "assistant", stopReason: "toolUse" } },
+    { type: "message", id: "t", parentId: "a", message: { role: "toolResult", content: "private" } },
+    { type: "message", id: "r", parentId: "t", message: { role: "assistant", stopReason: "stop",
+      content: [{ type: "thinking", thinking: "private" }, { type: "text", text: output }] } },
+    { type: "usage", parentId: "r", id: "usage" },
+    { type: "compaction", parentId: "usage", id: "compaction" },
+  ];
+  appendFileSync(file, entries.map(x => JSON.stringify(x)).join("\n") + "\n");
+  const stable = async () => {};
+  assert.equal(await piReply(file, anchor, stable), output);
+  await assert.rejects(piReply(file, anchor, async () => appendFileSync(file, "\n")), /pi_turn_unconfirmed/);
+  appendFileSync(file, Buffer.alloc(8 * 1024 * 1024));
+  await assert.rejects(piReply(file, anchor, stable), /pi_turn_unconfirmed/);
+});
+
+test("a recycled agent name between receipt publication and dispatch cannot redirect a task", t => {
+  const { dir, call } = statelessFixture(t);
+  writeFileSync(join(dir, "recycle-name"), "");
+  assert.throws(() => call("run", "--name", "review", "--task", "private", "--async"), (e: unknown) =>
+    JSON.parse((e as { stdout: string }).stdout).status === "unconfirmed");
+  assert.ok(!readdirSync(dir).includes("delivery-attempts"));
+});
+
+test("blocked async submission returns an uncertain receipt without claiming success", t => {
+  const { call } = statelessFixture(t);
+  assert.throws(() => call("run", "--async", "--task", "blocked"), (e: unknown) => {
+    const result = JSON.parse((e as { stdout: string }).stdout);
+    return result.status === "unconfirmed" && result.reason === "agent_blocked" && !!result.receipt;
+  });
+});
+
+test("async submission waits for work to start before returning a collectable receipt", t => {
+  const { dir, call } = statelessFixture(t);
+  const { receipt, pane } = JSON.parse(call("run", "--name", "review", "--task", "Inspect", "--async"));
+  assert.equal(readFileSync(join(dir, "destination-review"), "utf8"), pane);
+  const wait = JSON.parse(readFileSync(join(dir, "wait-review"), "utf8"));
+  assert.ok(wait.includes("--wait") && wait.includes("working") && !wait.includes("idle"));
   assert.equal(JSON.parse(call("collect", receipt)).result, "Inspect");
+  const waited = readFileSync(join(dir, "waited"), "utf8");
+  assert.match(waited, /^w1:p\d+\n$/);
+  const tampered = receipt.replace(/\.p\d+-/, ".p1-");
+  assert.throws(() => call("collect", tampered), (error: unknown) =>
+    JSON.parse((error as { stdout: string }).stdout).reason === "identity_changed");
+  assert.equal(readFileSync(join(dir, "waited"), "utf8"), waited);
   writeFileSync(join(dir, "session"), "replacement");
   assert.throws(() => call("collect", receipt), (error: unknown) =>
     JSON.parse((error as { stdout: string }).stdout).reason === "identity_changed");
 });
 
 test("parallel skill loads and dispatches distinct tasks concurrently in argument order", t => {
-  const { skills, diagnostics } = loadSkillsFromDir({ dir: join(experiment, "herdr-delegation"), source: "path" });
+  const { skills, diagnostics } = loadSkillsFromDir({ dir: skillDir, source: "path" });
   assert.deepEqual(diagnostics, []);
   assert.deepEqual(skills.map(skill => skill.name), ["herdr-delegation"]);
   const skill = readFileSync(skills[0].filePath, "utf8");
   assert.ok(Buffer.byteLength(skill) <= 512);
   assert.match(skill, /scripts\/herdr-delegate (?:batch|--help)/);
-  assert.doesNotMatch(skill, /preset|--agent/);
+  assert.match(skill, /\bPi\b/);
+  assert.match(skill, /references\/configure.md/);
+  assert.match(readFileSync(join(skillDir, "references/configure.md"), "utf8"), /models/);
+  assert.doesNotMatch(skill, /preset|--agent|--kind|claude|codex|agy/);
 
   const { call } = statelessFixture(t);
   const [first, second] = JSON.parse(call("batch", "first", "second"));
   assert.equal(first.result, "first");
   assert.equal(second.result, "second");
   assert.notEqual(first.receipt.split(".")[0], second.receipt.split(".")[0]);
+});
+
+test("async batch receipts are recoverable in the original pane and collectable together", t => {
+  const { dir, call } = statelessFixture(t);
+  const [global] = configFiles(dir);
+  writeFileSync(global, JSON.stringify({ harnesses: { pi: { models: ["other/large"] } } }));
+  const jobs = JSON.parse(call("batch", "first", "second", "--async"));
+  assert.ok(jobs.every((job: { receipt: string }) => job.receipt.length > 80));
+  const receipts = jobs.map((v: { receipt: string }) => v.receipt);
+  const foreign = JSON.parse(readFileSync(join(dir, "token-" + jobs[0].pane), "utf8"));
+  foreign.tokens.hd_parent = "wrong";
+  writeFileSync(join(dir, "token-fake"), JSON.stringify(foreign));
+  const listed = JSON.parse(call("pending"));
+  assert.deepEqual(listed.map((v: { receipt: string }) => v.receipt).sort(), [...receipts].sort());
+  const results = JSON.parse(call("collect", ...receipts));
+  assert.deepEqual(results.map((r: {result: string}) => r.result), ["first", "second"]);
+  assert.deepEqual(JSON.parse(call("pending")), []);
+  assert.equal(readFileSync(join(dir, "delivery-attempts"), "utf8").trim().split("\n").length, 2);
+});
+
+test("a lost acknowledgement leaves a recoverable receipt, never a second delivery", t => {
+  const { dir, call } = statelessFixture(t);
+  let receipt = "";
+  assert.throws(() => call("run", "--name", "once", "--task", "ack-lost"), (e: unknown) => {
+    const reply = JSON.parse((e as { stdout: string }).stdout);
+    receipt = reply.receipt;
+    return reply.status === "unconfirmed" && !!receipt && !("result" in reply);
+  });
+  assert.equal(JSON.parse(call("pending"))[0].receipt, receipt);
+  for (let i = 0; i < 2; i++) {
+    const recovered = JSON.parse(call("collect", receipt, "--keep"));
+    assert.equal(recovered.status, "result_candidate");
+    assert.equal(recovered.result, "ack-lost");
+    assert.equal(recovered.receipt, receipt);
+  }
+  assert.equal(readFileSync(join(dir, "delivery-attempts"), "utf8"), "once\n");
 });
 
 test("partial batch failure keeps the successful result and reports the uncertain receipt", t => {

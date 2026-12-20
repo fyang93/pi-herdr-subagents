@@ -12,5 +12,5 @@
     "verbatimModuleSyntax": true,
     "skipLibCheck": true
   },
-  "include": ["pi-extension", "test", "experiments/delegation/herdr-delegation/scripts"]
+  "include": ["pi-extension", "test", "skills/herdr-delegation/scripts"]
 }

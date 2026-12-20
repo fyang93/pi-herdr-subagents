@@ -17,10 +17,10 @@ jobs:
           cache: npm
       - run: npm ci --ignore-scripts
       - run: npm test
-      - name: Herdr delegation CLI (offline)
-        run: node --test skills/herdr-delegation/test/*.test.mjs
+      - name: Archived stateful CLI (offline)
+        run: node --test experiments/delegation/stateful/herdr-delegation/test/*.test.mjs
       - name: Pi runtime contracts (local simulated model)
         run: npm run test:runtime
       - uses: oven-sh/setup-bun@v2
-      - name: Parallel delegation CLI (Bun)
+      - name: Pi delegation CLI (Bun)
         run: TEST_BUN="$(command -v bun)" node --test test/delegation-skill.test.ts

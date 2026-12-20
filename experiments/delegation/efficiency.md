@@ -2,19 +2,19 @@
 
 **E 达到预登记门槛。** 对比本轮修正后的极简 CLI，每个完整任务少用 35.7% tokens、耗时下降 16.7%、估算费用下降 15.4%。若不要求独立调查，单 Pi 的单次尝试仍然最快。
 
-当前版本使用[动态委托与原生参数](dynamic.md)，下表是旧版 E 的基线。在项目目录中临时加载 [E](herdr-delegation/SKILL.md)，不要同时加载同名 Skill 或旧扩展：
+当前版本使用[动态委托与原生参数](dynamic.md)，下表是旧版 E 的基线。在项目目录中临时加载 [Pi 版](../../skills/herdr-delegation/SKILL.md)，不要同时加载同名 Skill 或旧扩展：
 
 ```sh
-pi --skill /absolute/path/to/experiments/delegation/herdr-delegation
+pi --skill /absolute/path/to/skills/herdr-delegation
 ```
 
 也可从 Herdr pane 直接使用：
 
 ```sh
-/absolute/path/to/experiments/delegation/herdr-delegation/scripts/herdr-delegate batch 'Check the parser' 'Check the limits'
+/absolute/path/to/skills/herdr-delegation/scripts/herdr-delegate batch 'Check the parser' 'Check the limits'
 ```
 
-每次 1–4 项，使用相同 kind，结果按输入顺序返回；有一项未确认时退出码非零，其余结果仍可用。不要重发整个批次。支持原来的 run/collect。只读是指令，不是权限隔离；请使用无凭据的工具环境。保留子端，不自动清理或唤醒。未验证跨 CLI 效率。
+每次 1–4 项，均启动 Pi，结果按输入顺序返回；有一项未确认时退出码非零，其余结果仍可用。不要重发整个批次。支持原来的 run/collect。只读是指令，不是权限隔离；请使用无凭据的工具环境。保留子端，不自动清理或唤醒。未验证跨 CLI 效率。
 
 ## 预登记
 
