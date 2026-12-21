@@ -40,23 +40,27 @@ test("native arm is discoverable without the helper or the extension", () => {
   assert.doesNotMatch(body, /\.mjs|subagent/);
 });
 
+// The hostile project bunfig below tests the launcher, not the fake executables.
+const fakeRuntime = process.execPath + ("bun" in process.versions ? " --config=/dev/null" : "");
+
 function statelessFixture(t: TestContext) {
   const dir = mkdtempSync(join(tmpdir(), "herdr-receipt-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   mkdirSync(join(dir, ".git"));
   writeFileSync(join(dir, ".git/HEAD"), "ref: refs/heads/main\n");
   symlinkSync(process.execPath, join(dir, "node"));
-  if (process.env.TEST_BUN) symlinkSync(process.env.TEST_BUN, join(dir, "bun"));
+  const bun = process.env.TEST_BUN || ("bun" in process.versions && process.execPath);
+  if (bun) symlinkSync(bun, join(dir, "bun"));
   // Project Bun settings and .env must not change the launcher's environment.
   writeFileSync(join(dir, ".env"), "HERDR_REMOTE=1\n");
   writeFileSync(join(dir, "bunfig.toml"), 'preload = ["./missing.ts"]\n');
   const env = { PATH: dir, HOME: join(dir, "home"), PI_CODING_AGENT_DIR: join(dir, "config"), HERDR_ENV: "1", HERDR_PANE_ID: "w1:p1", HERDR_SOCKET_PATH: join(dir, "fake") };
-  writeFileSync(join(dir, "pi"), `#!${process.execPath}
+  writeFileSync(join(dir, "pi"), `#!${fakeRuntime}
 if (process.argv[3] !== "--list-models") process.exit(2);
 console.log("a  b  64k\\nother large 128k\\nlocal small 128k");
 `, { mode: 0o700 });
   // Each call is a new process, as with the real Herdr. Only the fake server stores the prompt.
-  writeFileSync(join(dir, "herdr"), `#!${process.execPath}
+  writeFileSync(join(dir, "herdr"), `#!${fakeRuntime}
 const fs = require("node:fs");
 const [group, command, ...args] = process.argv.slice(2);
 const byPane = command === "prompt" && args[0].startsWith("w1:");
@@ -74,7 +78,8 @@ const agent = { name, agent: "pi", pane_id: pane, cwd: process.cwd(),
   agent_status: "idle", focused: name === "focused", interactive_ready: true };
 let result = { agent };
 switch (group + " " + command) {
-  case "pane current": result = { pane: { pane_id: process.env.HERDR_PANE_ID, workspace_id:"w1", tab_id:"w1:t1" } }; break;
+  case "pane current": result = { pane: { pane_id: process.env.HERDR_PANE_ID, workspace_id:"w1", tab_id:"w1:t1",
+    agent_session: fs.existsSync("parent-session") ? {value:fs.readFileSync("parent-session", "utf8")} : undefined } }; break;
   case "tab create": {
     if (!args.includes("--no-focus") || args.includes("--focus") || args[args.indexOf("--workspace")+1] !== "w1" ||
         args[args.indexOf("--cwd")+1] !== process.cwd()) process.exit(2);
@@ -95,6 +100,7 @@ switch (group + " " + command) {
     result = { panes }; break;
   }
   case "pane close":
+    if (fs.existsSync("refuse-close")) { fs.writeFileSync("refused", ""); process.exit(1); }
     fs.rmSync("token-" + name, { force:true });
     fs.writeFileSync("closed-" + name, "", {flag:"wx"}); process.exit(0);
   case "pane run": {
@@ -118,10 +124,17 @@ switch (group + " " + command) {
     fs.writeFileSync("pane-" + name, pane, { flag: "wx" });
     fs.writeFileSync("name-" + pane, name);
     break;
-  case "agent get": break;
+  case "agent get":
+    if (fs.existsSync("accepted") && fs.existsSync("working") && !fs.existsSync("lag")) agent.agent_status = "working";
+    if (fs.existsSync("takeover")) agent.focused = true;
+    break;
   case "agent wait":
     fs.appendFileSync("waited", name + "\\n");
-    for (let i = 0; i < 250 && fs.existsSync("pause"); i++)
+    if (fs.existsSync("lag")) {
+      if (args.includes("working")) { fs.unlinkSync("lag"); agent.agent_status = "working"; }
+      break;
+    }
+    for (let i = 0; i < 250 && (fs.existsSync("pause") || (fs.existsSync("accepted") && !fs.existsSync(path))); i++)
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
     break;
   case "agent prompt": {
@@ -142,14 +155,24 @@ switch (group + " " + command) {
       }
     } else if (args[1].endsWith("second")) fs.writeFileSync("second-started", "");
     else if (args[1].endsWith("timeout")) process.exit(1);
+    // Pi runs independently of the caller waiting for the prompt acknowledgement.
+    if (fs.existsSync("working")) {
+      fs.writeFileSync("accepted", "");
+      for (let i = 0; i < 500 && fs.existsSync("working"); i++)
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+    }
     const answer = args[1];
     const lines = [
       { type: "session", id: "file" },
-      { type: "message", id: "u", parentId: null, message: { role: "user", content: [{ type: "text", text: args[1] }] } },
+      { type: "message", id: "u", parentId: null, message: { role: "user", content: [{ type: "text", text: args[1].trim() }] } },
       { type: "message", id: "a", parentId: "u", message: { role: "assistant", provider, model:ids.join("/"), stopReason: "stop",
         content: [{ type: "thinking", thinking: "private" }, { type: "text", text: answer }] } },
     ];
     fs.appendFileSync(path, lines.map(x => JSON.stringify(x)).join("\\n") + "\\n");
+    if (fs.existsSync("server-timeout")) {
+      console.error(JSON.stringify({ error: { code: "timeout" } }));
+      process.exit(1);
+    }
     // The model finished, but the caller never received the dispatch acknowledgement.
     if (args[1].endsWith("ack-lost")) process.exit(1);
     break;
@@ -305,7 +328,7 @@ test("project expansion requires global approval of the exact checkout and conte
 test("OpenCode launches only in a new Herdr tab; only the native session export supplies the answer", t => {
   const { dir, call } = statelessFixture(t);
   const [global] = configFiles(dir);
-  writeFileSync(join(dir, "opencode"), `#!${process.execPath}
+  writeFileSync(join(dir, "opencode"), `#!${fakeRuntime}
 const fs = require("node:fs"), args = process.argv.slice(2);
 const pane = process.env.HERDR_PANE_ID;
 if (args[0] !== "db" && (!pane || pane === "w1:p1")) process.exit(2);
@@ -363,7 +386,7 @@ test("a claimed native job removes its private reply if its caller dies", { skip
   const { dir, env } = statelessFixture(t);
   const [global] = configFiles(dir);
   writeFileSync(global, '{"harnesses":{"opencode":{}}}');
-  writeFileSync(join(dir, "opencode"), `#!${process.execPath}
+  writeFileSync(join(dir, "opencode"), `#!${fakeRuntime}
 const fs = require("node:fs");
 fs.writeFileSync("claimed", "");
 for (let i = 0; i < 250 && !fs.existsSync("finish"); i++)
@@ -391,7 +414,7 @@ test("Claude API failures return a safe reason from this launch, never the provi
   const { dir, call } = statelessFixture(t);
   const [global] = configFiles(dir);
   writeFileSync(global, JSON.stringify({ harnesses: { claude: {} } }));
-  writeFileSync(join(dir, "claude"), `#!${process.execPath}
+  writeFileSync(join(dir, "claude"), `#!${fakeRuntime}
 const fs = require("node:fs"), path = require("node:path"), cwd = process.cwd();
 const sessionId = process.argv[process.argv.indexOf("--session-id")+1];
 const task = fs.readFileSync(0, "utf8");
@@ -419,7 +442,7 @@ test("agy gets one literal --print value and needs a matching persistent transcr
   const { dir, call } = statelessFixture(t);
   const [global] = configFiles(dir);
   writeFileSync(global, JSON.stringify({ harnesses: { agy: {} } }));
-  writeFileSync(join(dir, "agy"), `#!${process.execPath}
+  writeFileSync(join(dir, "agy"), `#!${fakeRuntime}
 const fs = require("node:fs"), path = require("node:path");
 const args = process.argv.slice(2);
 if (args.join(" ") === "login --status") process.exit(fs.existsSync("signed-out") ? 1 : 0);
@@ -521,7 +544,7 @@ test("Pi returns verbatim text without requiring the model to echo transport mar
   for (const changed of [
     data.trimEnd(), data + '{"secret":\n', data.replace("if ready:", "if changed:"),
     data.replace('"parentId":"u"', '"parentId":"wrong"'),
-    data.replace('"type":"text","text":"  if', '"type":"toolCall","text":"  if'),
+    data.replace('"type":"text","text":"if', '"type":"toolCall","text":"if'),
     data + '{"type":"message","parentId":"a","id":"next","message":{"role":"user","content":"secret"}}\n',
     data + '{"type":"branch_summary","parentId":"a","id":"other"}\n',
     ...["length", "error", "aborted", "toolUse"].map(stop => data.replace('"stop"', JSON.stringify(stop))),
@@ -691,6 +714,127 @@ test("parallel skill loads and dispatches distinct tasks concurrently in argumen
   assert.equal(second.result, "second");
   assert.notEqual(first.receipt.split(".")[0], second.receipt.split(".")[0]);
 });
+
+test("lifecycle: five completed jobs close exactly their own panes and preserve native sessions", t => {
+  const { dir, call, sessionPath } = statelessFixture(t);
+  const tasks = ["first", "second", "third", "fourth", "fifth"];
+  const jobs: { receipt: string; result: string; pane: string; cleanup: string }[] =
+    JSON.parse(call("batch", ...tasks));
+  assert.deepEqual(jobs.map(j => j.result), tasks);
+  const panes = jobs.map(j => j.pane);
+  assert.equal(new Set(panes).size, tasks.length);
+  assert.ok(!panes.includes("w1:p1"));
+  assert.deepEqual(readdirSync(dir).filter(f => f.startsWith("closed-")).sort(),
+    panes.map(p => "closed-" + p).sort());
+  for (const job of jobs) {
+    assert.equal(job.cleanup, "closed");
+    const lines = readFileSync(sessionPath(job.receipt.split(".")[0]), "utf8").trim().split("\n");
+    assert.equal(JSON.parse(lines.at(-1)!).message.content.at(-1).text, job.result);
+  }
+  assert.deepEqual(JSON.parse(call("pending")), []);
+});
+
+test("lifecycle: recover a late answer after SIGKILL during dispatch without resending",
+  { skip: process.platform !== "linux" }, async t => {
+    const { dir, call, env, sessionPath } = statelessFixture(t);
+    const working = join(dir, "working");
+    writeFileSync(working, "");
+    writeFileSync(join(dir, "lag"), ""); // provider accepted, Herdr still reports idle
+    const caller = spawn(cli, ["run", "--name", "late", "--task", "once"], { cwd: dir, env, stdio: "ignore" });
+    const exited = once(caller, "exit");
+    try {
+      for (let i = 0; i < 150 && !existsSync(join(dir, "accepted")); i++) await sleep(20);
+      assert.ok(existsSync(join(dir, "accepted")));
+      caller.kill("SIGKILL");
+      assert.equal((await exited)[1], "SIGKILL");
+      const pending = JSON.parse(call("pending"));
+      assert.equal(pending.length, 1);
+      const { pane, receipt } = pending[0];
+      for (let i = 0; i < 150 && !existsSync(join(dir, "waited")); i++) await sleep(20);
+      assert.ok(existsSync(join(dir, "waited")));
+      assert.ok(!existsSync(join(dir, "closed-" + pane)));
+      assert.ok(!existsSync(sessionPath("late")));
+      rmSync(working);
+      // No CLI invocation is allowed to trigger the close.
+      for (let i = 0; i < 200 && !existsSync(join(dir, "closed-" + pane)); i++) await sleep(20);
+      assert.ok(existsSync(join(dir, "closed-" + pane)));
+      assert.deepEqual(JSON.parse(call("pending")), [{ pane, receipt, recovered: true }]);
+      env.HERDR_PANE_ID = "w1:p2";
+      assert.deepEqual(JSON.parse(call("pending")), []);
+      assert.throws(() => call("collect", receipt));
+      env.HERDR_PANE_ID = "w1:p1";
+      writeFileSync(join(dir, "parent-session"), "other");
+      assert.deepEqual(JSON.parse(call("pending")), []);
+      assert.throws(() => call("collect", receipt));
+      rmSync(join(dir, "parent-session"));
+      const original = readFileSync(sessionPath("late"), "utf8");
+      const index = original.lastIndexOf("once");
+      assert.ok(index > original.indexOf("once"));
+      writeFileSync(sessionPath("late"), original.slice(0, index) + "evil" + original.slice(index + 4));
+      assert.throws(() => call("collect", receipt));
+      writeFileSync(sessionPath("late"), original);
+      const recovered = JSON.parse(call("collect", receipt));
+      assert.equal(recovered.result, "once");
+      assert.equal(recovered.cleanup, "recovered");
+      assert.equal(readFileSync(join(dir, "delivery-attempts"), "utf8"), "late\n");
+      assert.deepEqual(JSON.parse(call("pending")), []);
+    } finally {
+      rmSync(working, { force: true });
+      if (caller.exitCode === null && caller.signalCode === null) caller.kill("SIGKILL");
+      await exited;
+    }
+  });
+
+test("lifecycle: a timed-out dispatch cannot treat a refused close as a recovered pane",
+  { skip: process.platform !== "linux" }, async t => {
+    const { dir, call } = statelessFixture(t);
+    writeFileSync(join(dir, "server-timeout"), "");
+    writeFileSync(join(dir, "refuse-close"), "");
+    assert.throws(() => call("run", "--name", "slow", "--task", "finish"), (e: unknown) =>
+      JSON.parse((e as { stdout: string }).stdout).reason === "timeout");
+    for (let i = 0; i < 150 && !existsSync(join(dir, "refused")); i++) await sleep(20);
+    assert.ok(existsSync(join(dir, "refused")));
+    const pending = JSON.parse(call("pending"));
+    assert.equal(pending.length, 1);
+    assert.ok(!pending[0].recovered);
+    writeFileSync(join(dir, "takeover"), "");
+    const job = JSON.parse(call("collect", pending[0].receipt));
+    assert.equal(job.cleanup, "kept");
+    assert.equal(job.result, "finish");
+    assert.ok(!existsSync(join(dir, "closed-" + job.pane)));
+    assert.equal(readFileSync(join(dir, "delivery-attempts"), "utf8"), "slow\n");
+  });
+
+test("lifecycle: collecting after user takeover preserves the focused pane", t => {
+  const { dir, call } = statelessFixture(t);
+  const { pane, receipt } = JSON.parse(call("run", "--async", "--task", "review"));
+  writeFileSync(join(dir, "takeover"), "");
+  const collected = JSON.parse(call("collect", receipt));
+  assert.equal(collected.result, "review");
+  assert.equal(collected.cleanup, "kept");
+  assert.ok(!existsSync(join(dir, "closed-" + pane)));
+});
+
+// Exercise the shared reader directly: custom dispatchers also use piAnchor before sending.
+test("lifecycle: Pi strips a trailing Markdown newline but internal whitespace still binds the turn",
+  async t => {
+    const dir = mkdtempSync(join(tmpdir(), "herdr-markdown-"));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const file = join(dir, "session.jsonl");
+    const task = "Review:\n    run()\n";
+    const anchor = piAnchor(file, task);
+    const replay = (content: string) => {
+      const rows = [
+        { type: "message", id: "u", message: { role: "user", content } },
+        { type: "message", id: "a", parentId: "u", message: { role: "assistant", stopReason: "stop",
+          content: [{ type: "text", text: "OK\n" }] } },
+      ];
+      writeFileSync(file, rows.map(row => JSON.stringify(row)).join("\n") + "\n");
+      return piReply(file, anchor, async () => {});
+    };
+    await assert.rejects(replay("Review:\nrun()"), /pi_turn_unconfirmed/);
+    assert.equal(await replay(task.trimEnd()), "OK\n");
+  });
 
 test("async batch receipts are recoverable in the original pane and collectable together", t => {
   const { dir, call } = statelessFixture(t);

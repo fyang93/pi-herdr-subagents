@@ -5,7 +5,8 @@ import { isAbsolute } from 'node:path';
 
 const maxTurn = 8 * 1024 * 1024;
 const metadata = new Set(['usage', 'model_change', 'thinking_level_change', 'custom', 'session_info', 'label', 'compaction']);
-const hash = (text: string) => createHash('sha256').update(text).digest('hex').slice(0, 24);
+// Interactive Pi trims the submitted input. Never normalize internal whitespace or the answer.
+const promptHash = (text: string) => createHash('sha256').update(text.trim()).digest('hex').slice(0, 24);
 
 function requireTurn(ok: unknown): asserts ok {
   if (!ok) throw new Error('pi_turn_unconfirmed');
@@ -15,7 +16,7 @@ export function piAnchor(path: string, prompt: string, expectedSize?: number): s
   const file = lstatSync(path, { throwIfNoEntry: false });
   requireTurn(!file || file.isFile());
   requireTurn(expectedSize === undefined || expectedSize === file?.size);
-  return `p${file?.size ?? 0}-${hash(prompt)}`;
+  return `p${file?.size ?? 0}-${promptHash(prompt)}`;
 }
 
 export function piPath(session: { kind: string; source: string; value: string }): string {
@@ -43,7 +44,7 @@ function answer(data: Buffer, expected: string, model?: string): string {
       requireTurn(role === 'user');
       const text = typeof content === 'string' ? content :
         Array.isArray(content) && content.length === 1 && content[0].type === 'text' && content[0].text;
-      requireTurn(typeof text === 'string' && hash(text) === expected);
+      requireTurn(typeof text === 'string' && promptHash(text) === expected);
       started = true;
       continue;
     }
@@ -67,6 +68,10 @@ export async function piReply(path: string, anchor: string, recheck: (end: numbe
     const before = fstatSync(fd);
     const length = before.size - offset;
     requireTurn(before.isFile() && Number.isSafeInteger(offset) && offset >= 0 && length > 0 && length <= maxTurn);
+    if (offset > 0) {
+      const boundary = Buffer.alloc(1);
+      requireTurn(readSync(fd, boundary, 0, 1, offset - 1) === 1 && boundary[0] === 10);
+    }
     const bytes = Buffer.allocUnsafe(length);
     requireTurn(readSync(fd, bytes, 0, length, offset) === length);
     const result = answer(bytes, expected, model);
